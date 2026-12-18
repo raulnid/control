@@ -35,6 +35,8 @@ export function locationSourceLabel(source: LocationSource): string {
   switch (source) {
     case "gps":
       return "GPS";
+    case "wifi_wps":
+      return "Wi-Fi WPS";
     case "os_location":
       return "OS Location";
     case "ip_geo":

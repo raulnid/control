@@ -14,6 +14,12 @@ pub struct Config {
     pub heartbeat_secs: u64,
     /// Location refresh interval in seconds.
     pub location_interval_secs: u64,
+    /// Optional fixed location override (`lat,lng[,label]`) for headless/wired servers.
+    pub static_location: Option<(f64, f64, Option<String>)>,
+    /// MLS/BeaconDB-compatible Wi-Fi Positioning endpoint URL.
+    pub wps_url: String,
+    /// Disable Wi-Fi BSSID positioning (BeaconDB WPS).
+    pub disable_wps: bool,
     /// Disable IP-based geolocation fallback.
     pub disable_ip_geo: bool,
     /// Force HTTP/2 (h2c on plain HTTP; ALPN h2 on HTTPS).
@@ -37,6 +43,16 @@ impl Config {
             interval_secs: env_u64("CONTROL_INTERVAL_SECS", 10),
             heartbeat_secs: env_u64("CONTROL_HEARTBEAT_SECS", 30),
             location_interval_secs: env_u64("CONTROL_LOCATION_INTERVAL_SECS", 600),
+            static_location: env::var("CONTROL_LOCATION")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| parse_static_location(&s))
+                .transpose()?,
+            wps_url: env::var("CONTROL_WPS_URL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://api.beacondb.net/v1/geolocate".to_string()),
+            disable_wps: env_bool("CONTROL_NO_WPS"),
             disable_ip_geo: env_bool("CONTROL_NO_IP_GEO"),
             prefer_http2: env_bool("CONTROL_HTTP2"),
             tls_cert: env::var("CONTROL_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
@@ -73,6 +89,13 @@ impl Config {
                         .parse()
                         .map_err(|_| "--location-interval must be a positive integer")?;
                 }
+                "--location" => {
+                    cfg.static_location = Some(parse_static_location(&next_val(&mut args, "--location")?)?);
+                }
+                "--wps-url" => {
+                    cfg.wps_url = next_val(&mut args, "--wps-url")?;
+                }
+                "--no-wps" => cfg.disable_wps = true,
                 "--no-ip-geo" => cfg.disable_ip_geo = true,
                 "--http2" => cfg.prefer_http2 = true,
                 "--tls-cert" => cfg.tls_cert = Some(PathBuf::from(next_val(&mut args, "--tls-cert")?)),
@@ -113,6 +136,30 @@ fn env_bool(key: &str) -> bool {
     )
 }
 
+fn parse_static_location(raw: &str) -> Result<(f64, f64, Option<String>), String> {
+    let mut parts = raw.splitn(3, ',');
+    let lat: f64 = parts
+        .next()
+        .ok_or_else(|| "invalid --location: expected lat,lng[,label]".to_string())?
+        .trim()
+        .parse()
+        .map_err(|_| "invalid latitude in --location".to_string())?;
+    let lng: f64 = parts
+        .next()
+        .ok_or_else(|| "invalid --location: expected lat,lng[,label]".to_string())?
+        .trim()
+        .parse()
+        .map_err(|_| "invalid longitude in --location".to_string())?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+        return Err("coordinates out of range in --location".to_string());
+    }
+    let label = parts
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok((lat, lng, label))
+}
+
 fn print_help() {
     eprintln!(
         "control-agent {} - ultra-lightweight device telemetry & power agent\n\
@@ -126,6 +173,9 @@ fn print_help() {
                --interval <SECS>        Local sensor poll interval [default: 10]\n\
                --heartbeat <SECS>       Heartbeat interval when idle [default: 30]\n\
                --location-interval <S>  Location refresh interval [default: 600]\n\
+               --location <LAT,LNG[,L]> Fixed coordinates for wired servers [env: CONTROL_LOCATION]\n\
+               --wps-url <URL>          Wi-Fi WPS endpoint [default: https://api.beacondb.net/v1/geolocate]\n\
+               --no-wps                 Disable Wi-Fi BSSID positioning [env: CONTROL_NO_WPS]\n\
                --no-ip-geo              Disable IP geolocation fallback [env: CONTROL_NO_IP_GEO]\n\
                --http2                  Use HTTP/2 streaming (h2c on http, h2 on https) [env: CONTROL_HTTP2]\n\
                --tls-cert <PATH>        Client mTLS cert PEM (step-ca) [env: CONTROL_TLS_CERT]\n\

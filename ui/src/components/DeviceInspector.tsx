@@ -507,6 +507,15 @@ export function DeviceInspector({
               )}
               <div className="text-[11px] font-mono text-[#787774] dark:text-[#9B9A97] mt-0.5">
                 {loc.lat.toFixed(5)}, {loc.lng.toFixed(5)}
+                {loc.accuracy_m !== undefined && loc.source !== "manual" && (
+                  <span className="ml-1.5 opacity-75">
+                    (±
+                    {loc.accuracy_m >= 1000
+                      ? `${(loc.accuracy_m / 1000).toFixed(1)}km`
+                      : `${Math.round(loc.accuracy_m)}m`}
+                    )
+                  </span>
+                )}
               </div>
             </button>
           ) : (

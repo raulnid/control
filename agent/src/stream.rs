@@ -84,7 +84,7 @@ impl AgentState {
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.location_interval_secs));
 
         if force_location || network_changed || location_stale {
-            if let Some(loc) = location::resolve_location(cfg.disable_ip_geo).await {
+            if let Some(loc) = location::resolve_location(cfg).await {
                 self.cached_location = Some(loc);
             }
             self.last_location_fetch = Some(Instant::now());

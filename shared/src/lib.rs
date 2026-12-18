@@ -60,6 +60,7 @@ pub struct BatteryInfo {
 #[serde(rename_all = "snake_case")]
 pub enum LocationSource {
     Gps,
+    WifiWps,
     OsLocation,
     IpGeo,
     Manual,

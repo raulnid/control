@@ -50,8 +50,19 @@ pub fn collect_footprint() -> AgentFootprint {
     imp::collect_footprint()
 }
 
+#[derive(Debug, Clone)]
+pub struct WifiAccessPoint {
+    pub mac_address: String,
+    pub signal_strength: Option<i32>,
+    pub frequency: Option<u32>,
+}
+
 pub async fn collect_os_location() -> Option<LocationInfo> {
     imp::collect_os_location().await
+}
+
+pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
+    imp::scan_wifi_aps().await
 }
 
 pub fn trigger_power_action(action: PowerAction, dry_run: bool) -> Result<String, String> {

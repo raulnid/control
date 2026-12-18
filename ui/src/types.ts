@@ -32,7 +32,12 @@ export interface BatteryInfo {
   power_watts?: number;
 }
 
-export type LocationSource = "gps" | "os_location" | "ip_geo" | "manual";
+export type LocationSource =
+  | "gps"
+  | "wifi_wps"
+  | "os_location"
+  | "ip_geo"
+  | "manual";
 
 export interface LocationInfo {
   lat: number;

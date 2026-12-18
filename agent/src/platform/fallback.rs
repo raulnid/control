@@ -42,8 +42,14 @@ pub fn collect_footprint() -> AgentFootprint {
     }
 }
 
+use super::WifiAccessPoint;
+
 pub async fn collect_os_location() -> Option<LocationInfo> {
     None
+}
+
+pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
+    Vec::new()
 }
 
 pub fn trigger_power_action(action: PowerAction) -> Result<String, String> {

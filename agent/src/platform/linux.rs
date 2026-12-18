@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-use super::now_unix_secs;
+use super::{WifiAccessPoint, now_unix_secs};
 
 /// Stable machine-derived ID using FNV-1a 64-bit over `/etc/machine-id` (zero extra crypto deps).
 pub fn device_id() -> String {
@@ -451,6 +451,185 @@ async fn read_geoclue_location() -> Option<LocationInfo> {
         source: LocationSource::OsLocation,
         updated_at: now_unix_secs(),
     })
+}
+
+/// Scan nearby Wi-Fi AP BSSIDs + RSSI for street-level Wi-Fi Positioning (BeaconDB / MLS).
+/// Prefers cached scans (zero radio disruption), only triggers an active scan if <2 APs cached.
+pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
+    // 1. Try NetworkManager (`nmcli`), works even without root if NM is running
+    let mut aps = scan_via_nmcli(false).await;
+    if aps.len() < 2 {
+        let rescanned = scan_via_nmcli(true).await;
+        if rescanned.len() > aps.len() {
+            aps = rescanned;
+        }
+    }
+
+    // 2. Fallback to `iw dev <wlan> scan dump` / `scan` (standard nl80211, works on minimal Linux)
+    if aps.len() < 2 {
+        if let Some(wlan) = find_wifi_interface() {
+            let dump = scan_via_iw(&wlan, true).await;
+            if dump.len() > aps.len() {
+                aps = dump;
+            }
+            if aps.len() < 2 {
+                let active = scan_via_iw(&wlan, false).await;
+                if active.len() > aps.len() {
+                    aps = active;
+                }
+            }
+        }
+    }
+
+    // Filter out locally-administered (randomized hotspot) BSSIDs and keep strongest 25
+    aps.retain(|ap| !is_locally_administered_mac(&ap.mac_address));
+    aps.sort_by(|a, b| b.signal_strength.cmp(&a.signal_strength));
+    aps.dedup_by(|a, b| a.mac_address.eq_ignore_ascii_case(&b.mac_address));
+    aps.truncate(25);
+    aps
+}
+
+fn find_wifi_interface() -> Option<String> {
+    let entries = fs::read_dir("/sys/class/net").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.join("wireless").exists() || path.join("phy80211").exists() {
+            if let Some(name) = entry.file_name().to_str() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn scan_via_nmcli(rescan: bool) -> Vec<WifiAccessPoint> {
+    let args: &[&str] = if rescan {
+        &["-t", "-e", "no", "-f", "BSSID,SIGNAL,FREQ", "dev", "wifi", "list", "--rescan", "yes"]
+    } else {
+        &["-t", "-e", "no", "-f", "BSSID,SIGNAL,FREQ", "dev", "wifi", "list", "--rescan", "no"]
+    };
+
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::process::Command::new("nmcli").args(args).output(),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut aps = Vec::new();
+    for line in text.lines() {
+        // With `-e no`, format is `AA:BB:CC:DD:EE:FF:78:5180 MHz` (6 colons in BSSID)
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() < 8 {
+            continue;
+        }
+        let bssid = parts[..6].join(":").to_ascii_lowercase();
+        if bssid.len() != 17 {
+            continue;
+        }
+        let signal_dbm = parts[6]
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .map(|pct| (pct.clamp(0, 100) / 2) - 100);
+        let freq = parts[7]
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u32>().ok());
+        aps.push(WifiAccessPoint {
+            mac_address: bssid,
+            signal_strength: signal_dbm,
+            frequency: freq,
+        });
+    }
+    aps
+}
+
+async fn scan_via_iw(iface: &str, dump_only: bool) -> Vec<WifiAccessPoint> {
+    let args: Vec<&str> = if dump_only {
+        vec!["dev", iface, "scan", "dump"]
+    } else {
+        vec!["dev", iface, "scan"]
+    };
+
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(7),
+        tokio::process::Command::new("iw").args(&args).output(),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut aps = Vec::new();
+    let mut cur_mac: Option<String> = None;
+    let mut cur_sig: Option<i32> = None;
+    let mut cur_freq: Option<u32> = None;
+
+    let flush = |aps: &mut Vec<WifiAccessPoint>,
+                 mac: &mut Option<String>,
+                 sig: &mut Option<i32>,
+                 freq: &mut Option<u32>| {
+        if let Some(m) = mac.take() {
+            aps.push(WifiAccessPoint {
+                mac_address: m,
+                signal_strength: sig.take(),
+                frequency: freq.take(),
+            });
+        }
+    };
+
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("BSS ") {
+            flush(&mut aps, &mut cur_mac, &mut cur_sig, &mut cur_freq);
+            let bssid = rest
+                .split(|c: char| !c.is_ascii_hexdigit() && c != ':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if bssid.len() == 17 {
+                cur_mac = Some(bssid);
+            }
+        } else {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("signal:") {
+                cur_sig = val
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<f32>().ok())
+                    .map(|f| f.round() as i32);
+            } else if let Some(val) = trimmed.strip_prefix("freq:") {
+                cur_freq = val
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<f32>().ok())
+                    .map(|f| f.round() as u32);
+            }
+        }
+    }
+    flush(&mut aps, &mut cur_mac, &mut cur_sig, &mut cur_freq);
+    aps
+}
+
+fn is_locally_administered_mac(mac: &str) -> bool {
+    let Some(first_hex) = mac.split(':').next() else {
+        return true;
+    };
+    let Ok(first_byte) = u8::from_str_radix(first_hex, 16) else {
+        return true;
+    };
+    // Bit 1 = locally administered (randomized phones/hotspots); Bit 0 = multicast
+    (first_byte & 0x03) != 0
 }
 
 /// Schedule power action after a tiny delay so the HTTP stream ACK flushes cleanly first.
