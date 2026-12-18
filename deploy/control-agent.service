@@ -1,0 +1,25 @@
+[Unit]
+Description=Control Ultra-Lightweight Device Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/control-agent
+ExecStart=/usr/local/bin/control-agent
+Restart=always
+RestartSec=3
+
+# Tight resource ceiling — agent typically uses ~2-4 MB RSS and ~0.0% idle CPU
+MemoryMax=16M
+CPUQuota=5%
+TasksMax=16
+OOMScoreAdjust=-500
+
+# Hardening (keeps systemctl poweroff/reboot/suspend working)
+NoNewPrivileges=no
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

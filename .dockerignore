@@ -1,0 +1,7 @@
+target/
+data/
+ui/node_modules/
+ui/dist/
+.git/
+*.tmp
+.DS_Store

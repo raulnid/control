@@ -1,0 +1,96 @@
+export type DeviceKind =
+  | "desktop"
+  | "laptop"
+  | "server"
+  | "sbc"
+  | "phone"
+  | "tablet"
+  | "router";
+
+export type ConnectionKind = "wifi" | "ethernet" | "cellular" | "unknown";
+
+export interface NetworkInfo {
+  local_ip: string;
+  interface: string;
+  connection_kind: ConnectionKind;
+  ssid?: string;
+  mac_address?: string;
+  broadcast_ip?: string;
+  subnet_prefix?: string;
+}
+
+export type BatteryStatus =
+  | "charging"
+  | "discharging"
+  | "full"
+  | "not_charging"
+  | "unknown";
+
+export interface BatteryInfo {
+  percent: number;
+  status: BatteryStatus;
+  power_watts?: number;
+}
+
+export type LocationSource = "gps" | "os_location" | "ip_geo" | "manual";
+
+export interface LocationInfo {
+  lat: number;
+  lng: number;
+  accuracy_m?: number;
+  label?: string;
+  source: LocationSource;
+  updated_at: number;
+}
+
+export interface AgentFootprint {
+  rss_kib: number;
+  uptime_secs: number;
+  load_avg_1m?: number;
+}
+
+export interface DeviceRecord {
+  id: string;
+  name: string;
+  hostname: string;
+  kind: DeviceKind;
+  os: string;
+  arch: string;
+  agent_version: string;
+  online: boolean;
+  last_seen: number;
+  network?: NetworkInfo;
+  battery?: BatteryInfo;
+  auto_location?: LocationInfo;
+  pinned_location?: LocationInfo;
+  footprint?: AgentFootprint;
+}
+
+export type PowerAction = "wake" | "shutdown" | "reboot" | "suspend";
+
+export type UiEvent =
+  | { type: "snapshot"; devices: DeviceRecord[] }
+  | { type: "device_updated"; device: DeviceRecord }
+  | { type: "device_removed"; device_id: string }
+  | {
+      type: "command_ack";
+      device_id: string;
+      command_id: string;
+      ok: boolean;
+      message: string;
+    };
+
+export interface HealthInfo {
+  ok: boolean;
+  version: string;
+  uptime_secs: number;
+  devices_total: number;
+  agents_connected: number;
+  server_rss_kib: number;
+}
+
+export interface ToastItem {
+  id: string;
+  tone: "neutral" | "success" | "error";
+  text: string;
+}

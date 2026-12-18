@@ -1,0 +1,113 @@
+@import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    overflow: hidden;
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Notion-style MapLibre refinements */
+.maplibregl-canvas {
+  outline: none;
+}
+
+.maplibregl-ctrl-attrib {
+  background: rgba(255, 255, 255, 0.72) !important;
+  backdrop-filter: blur(8px);
+  border-radius: 8px 0 0 0;
+  font-size: 10px !important;
+  color: #787774 !important;
+  padding: 2px 8px !important;
+}
+
+.dark .maplibregl-ctrl-attrib {
+  background: rgba(25, 25, 25, 0.75) !important;
+  color: #8c8b88 !important;
+}
+
+.dark .maplibregl-ctrl-attrib a {
+  color: #9b9a97 !important;
+}
+
+.maplibregl-ctrl-group {
+  background: rgba(255, 255, 255, 0.9) !important;
+  backdrop-filter: blur(12px);
+  border: 1px solid #e6e5e0 !important;
+  border-radius: 10px !important;
+  box-shadow: 0 4px 16px rgba(15, 15, 15, 0.06) !important;
+  overflow: hidden;
+}
+
+.dark .maplibregl-ctrl-group {
+  background: rgba(32, 32, 32, 0.9) !important;
+  border: 1px solid #2f2f2d !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35) !important;
+}
+
+.maplibregl-ctrl-group button {
+  width: 32px !important;
+  height: 32px !important;
+  border-color: #e6e5e0 !important;
+}
+
+.dark .maplibregl-ctrl-group button {
+  border-color: #2f2f2d !important;
+}
+
+.dark .maplibregl-ctrl-group button .maplibregl-ctrl-icon {
+  filter: invert(0.85);
+}
+
+/* Custom device map pin pulse animation */
+@keyframes pin-radar {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+}
+
+.pin-pulse {
+  animation: pin-radar 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* Minimal scrollbar */
+.notion-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.notion-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.notion-scroll::-webkit-scrollbar-thumb {
+  background: rgba(120, 119, 116, 0.22);
+  border-radius: 999px;
+}
+.notion-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 119, 116, 0.38);
+}
