@@ -1,6 +1,10 @@
-// Throwaway Kaniko build pod in the `jenkins` namespace.
-// Pushes private container images to GitHub Container Registry (ghcr.io/raulnid/control).
-// Requires k8s Secret `ghcr-push` in namespace `jenkins` (synced from OpenBao `infra/jenkins/github`).
+// Throwaway Kaniko + GitOps pod in the `jenkins` namespace.
+// 1. Builds and pushes private image to GitHub Container Registry (ghcr.io/raulnid/control).
+// 2. Updates `apps/production/control/deployment.yaml` in `raulnid/homelab` with the immutable
+//    `<short-sha>@<digest>` image reference so Flux automatically rolls out the new version.
+// Requires:
+//   - k8s Secret `ghcr-push` in namespace `jenkins` (synced from OpenBao `infra/jenkins/github`)
+//   - Jenkins credential `github-pat` (synced from OpenBao `infra/jenkins/github`)
 pipeline {
   agent {
     kubernetes {
@@ -24,6 +28,17 @@ spec:
         - name: ghcr-push
           mountPath: /kaniko/.docker
           readOnly: true
+    - name: git
+      image: alpine/git:2.47.2
+      command:
+        - cat
+      tty: true
+      resources:
+        requests:
+          cpu: 20m
+          memory: 32Mi
+        limits:
+          memory: 128Mi
   volumes:
     - name: ghcr-push
       secret:
@@ -42,7 +57,8 @@ spec:
   }
 
   environment {
-    IMAGE_REPO = 'ghcr.io/raulnid/control'
+    IMAGE_REPO   = 'ghcr.io/raulnid/control'
+    HOMELAB_REPO = 'https://github.com/raulnid/homelab.git'
   }
 
   stages {
@@ -59,6 +75,7 @@ spec:
               --dockerfile="${WORKSPACE}/deploy/Dockerfile" \
               --destination="${IMAGE_REPO}:${SHORT_SHA}" \
               --destination="${IMAGE_REPO}:latest" \
+              --digest-file="${WORKSPACE}/.image-digest" \
               --cache=true \
               --cache-repo="${IMAGE_REPO}/cache" \
               --snapshot-mode=redo \
@@ -67,6 +84,59 @@ spec:
               --label="org.opencontainers.image.source=https://github.com/raulnid/control" \
               --label="org.opencontainers.image.revision=${GIT_COMMIT}"
           '''
+        }
+      }
+    }
+
+    stage('Update Homelab GitOps') {
+      steps {
+        withCredentials([
+          usernamePassword(
+            credentialsId: 'github-pat',
+            usernameVariable: 'GH_USER',
+            passwordVariable: 'GH_TOKEN'
+          )
+        ]) {
+          container(name: 'git', shell: '/bin/sh') {
+            sh '''
+              set -eu
+              SHORT_SHA="$(echo "${GIT_COMMIT}" | cut -c1-8)"
+              DIGEST="$(xargs < "${WORKSPACE}/.image-digest")"
+              NEW_IMAGE="${IMAGE_REPO}:${SHORT_SHA}@${DIGEST}"
+              echo "Pinning homelab deployment to ${NEW_IMAGE}"
+
+              ASKPASS="$(mktemp)"
+              cat > "${ASKPASS}" <<'EOF'
+#!/bin/sh
+case "$1" in
+  *Username*) echo "${GH_USER}" ;;
+  *)          echo "${GH_TOKEN}" ;;
+esac
+EOF
+              chmod 700 "${ASKPASS}"
+              trap 'rm -rf "${ASKPASS}" /tmp/homelab' EXIT
+
+              export GIT_ASKPASS="${ASKPASS}"
+              export GIT_TERMINAL_PROMPT=0
+
+              git clone --depth=1 --branch=main "${HOMELAB_REPO}" /tmp/homelab
+              cd /tmp/homelab
+
+              MANIFEST="apps/production/control/deployment.yaml"
+              sed -i -E "s|(image:[[:space:]]*)${IMAGE_REPO}[^[:space:]]*|\\1${NEW_IMAGE}|g" "${MANIFEST}"
+
+              if git diff --quiet "${MANIFEST}"; then
+                echo "Homelab manifest already at ${NEW_IMAGE}; skipping push."
+                exit 0
+              fi
+
+              git config user.name "jenkins-bot"
+              git config user.email "jenkins@xzr.es"
+              git add "${MANIFEST}"
+              git commit -m "chore(control): bump image to ${SHORT_SHA}"
+              git push origin main
+            '''
+          }
         }
       }
     }
