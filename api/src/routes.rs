@@ -39,7 +39,7 @@ pub async fn install_script(
         .unwrap_or("127.0.0.1:8080");
 
     let server_url = format!("{proto}://{host}");
-    let rendered = INSTALL_AGENT_SCRIPT.replace("__CONTROL_DEFAULT_SERVER__", &server_url);
+    let rendered = INSTALL_AGENT_SCRIPT.replacen("__CONTROL_DEFAULT_SERVER__", &server_url, 1);
 
     let mut resp = (StatusCode::OK, rendered).into_response();
     resp.headers_mut().insert(

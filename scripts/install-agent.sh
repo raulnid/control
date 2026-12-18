@@ -8,7 +8,7 @@ set -euo pipefail
 #   sudo ./scripts/install-agent.sh --uninstall
 
 DEFAULT_SERVER="__CONTROL_DEFAULT_SERVER__"
-if [[ "$DEFAULT_SERVER" == "__CONTROL_DEFAULT_SERVER__" ]]; then
+if [[ "$DEFAULT_SERVER" == __CONTROL_DEFAULT_* ]]; then
   DEFAULT_SERVER=""
 fi
 
