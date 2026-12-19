@@ -2,17 +2,20 @@ use bytes::Bytes;
 use control_shared::{
     AgentFootprint, BatteryInfo, BatteryStatus, ConnectionKind, DeviceKind, DeviceRecord,
     LocationInfo, LocationSource, NetworkInfo, ServerFrame, Sha256, TelemetryPayload, UiEvent,
-    build_wol_packet, parse_mac,
+    build_wol_packet, is_valid_coords, is_valid_device_id, parse_mac,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
+
+/// Hard ceiling on tracked devices to bound memory even if an enrolled client misbehaves.
+pub const MAX_DEVICES: usize = 512;
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -33,30 +36,43 @@ pub struct AppState {
     /// Cached `arch -> (binary_path, sha256_hex)` scanned from `binaries_dir` at startup.
     pub agent_binaries: HashMap<String, (PathBuf, String)>,
     pub agent_url: Option<String>,
+    pub public_url: Option<String>,
+    pub step_ca_url: Option<String>,
+    pub device_domain: Option<String>,
     pub tls_enabled: bool,
     devices: RwLock<HashMap<String, DeviceRecord>>,
     connections: RwLock<HashMap<String, AgentConn>>,
+    /// Maps `device_id -> mTLS certificate subject` to prevent cross-device hijacking.
+    cert_owners: RwLock<HashMap<String, String>>,
     last_update_push: RwLock<HashMap<String, Instant>>,
-    pub ui_tx: broadcast::Sender<UiEvent>,
+    /// Pre-serialized SSE lines (`data: {...}\n\n`) shared zero-copy across all connected browsers.
+    pub ui_tx: broadcast::Sender<Bytes>,
+    dirty: AtomicBool,
     next_id: AtomicU64,
 }
 
+pub struct AppConfigMeta {
+    pub data_dir: PathBuf,
+    pub binaries_dir: Option<PathBuf>,
+    pub agent_url: Option<String>,
+    pub public_url: Option<String>,
+    pub step_ca_url: Option<String>,
+    pub device_domain: Option<String>,
+    pub tls_enabled: bool,
+    pub seed_demo: bool,
+}
+
 impl AppState {
-    pub fn new(
-        data_dir: PathBuf,
-        binaries_dir: Option<PathBuf>,
-        agent_url: Option<String>,
-        tls_enabled: bool,
-        seed_demo: bool,
-    ) -> Arc<Self> {
-        let _ = fs::create_dir_all(&data_dir);
-        let store_path = data_dir.join("devices.json");
+    pub fn new(meta: AppConfigMeta) -> Arc<Self> {
+        let _ = fs::create_dir_all(&meta.data_dir);
+        let store_path = meta.data_dir.join("devices.json");
 
         let mut loaded: HashMap<String, DeviceRecord> = fs::read_to_string(&store_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<DeviceRecord>>(&s).ok())
             .map(|list| {
                 list.into_iter()
+                    .take(MAX_DEVICES)
                     .map(|mut d| {
                         // On fresh API boot, all persisted devices start offline until their agent reconnects.
                         d.online = false;
@@ -66,13 +82,14 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        if seed_demo && loaded.is_empty() {
+        if meta.seed_demo && loaded.is_empty() {
             for dev in demo_devices() {
                 loaded.insert(dev.id.clone(), dev);
             }
         }
 
-        let agent_binaries = binaries_dir
+        let agent_binaries = meta
+            .binaries_dir
             .as_deref()
             .map(scan_agent_binaries)
             .unwrap_or_default();
@@ -89,18 +106,23 @@ impl AppState {
         let state = Arc::new(Self {
             started_at: Instant::now(),
             store_path,
-            binaries_dir,
+            binaries_dir: meta.binaries_dir,
             agent_binaries,
-            agent_url,
-            tls_enabled,
+            agent_url: meta.agent_url,
+            public_url: meta.public_url,
+            step_ca_url: meta.step_ca_url,
+            device_domain: meta.device_domain,
+            tls_enabled: meta.tls_enabled,
             devices: RwLock::new(loaded),
             connections: RwLock::new(HashMap::new()),
+            cert_owners: RwLock::new(HashMap::new()),
             last_update_push: RwLock::new(HashMap::new()),
             ui_tx,
+            dirty: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
         });
 
-        state.persist();
+        state.flush_now();
         state
     }
 
@@ -110,6 +132,10 @@ impl AppState {
 
     pub fn next_command_id(&self) -> String {
         format!("cmd-{}", self.next_seq_id())
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.devices.read().unwrap().len()
     }
 
     pub fn list_devices(&self) -> Vec<DeviceRecord> {
@@ -131,23 +157,48 @@ impl AppState {
         self.connections.read().unwrap().len()
     }
 
-    pub fn register_connection(
+    /// Check & record mTLS certificate subject ownership for a `device_id`.
+    /// Prevents one enrolled device certificate from spoofing or hijacking another device's ID.
+    pub fn claim_device_ownership(
         &self,
         device_id: &str,
-        conn_id: u64,
-        tx: mpsc::Sender<Bytes>,
-    ) {
+        peer_subject: &str,
+    ) -> Result<(), String> {
+        let mut owners = self.cert_owners.write().unwrap();
+        if let Some(existing) = owners.get(device_id) {
+            if existing != peer_subject {
+                return Err(format!(
+                    "mTLS subject '{peer_subject}' is not authorized for device '{device_id}'"
+                ));
+            }
+        } else {
+            owners.insert(device_id.to_string(), peer_subject.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn register_connection(&self, device_id: &str, conn_id: u64, tx: mpsc::Sender<Bytes>) {
         self.connections
             .write()
             .unwrap()
             .insert(device_id.to_string(), AgentConn { conn_id, tx });
     }
 
-    pub fn upsert_telemetry(&self, payload: TelemetryPayload) -> DeviceRecord {
+    pub fn upsert_telemetry(&self, mut payload: TelemetryPayload) -> Result<DeviceRecord, String> {
+        if !is_valid_device_id(&payload.device_id) {
+            return Err("invalid device_id".to_string());
+        }
+        sanitize_telemetry(&mut payload);
+
         let now = now_unix_secs();
-        let update_available = self.has_newer_binary(&payload.arch, payload.binary_sha256.as_deref());
+        let update_available =
+            self.has_newer_binary(&payload.arch, payload.binary_sha256.as_deref());
+
         let record = {
             let mut guard = self.devices.write().unwrap();
+            if !guard.contains_key(&payload.device_id) && guard.len() >= MAX_DEVICES {
+                return Err(format!("device limit ({MAX_DEVICES}) reached"));
+            }
             let entry = guard
                 .entry(payload.device_id.clone())
                 .or_insert_with(|| DeviceRecord {
@@ -200,11 +251,11 @@ impl AppState {
             entry.clone()
         };
 
-        self.persist();
-        let _ = self.ui_tx.send(UiEvent::DeviceUpdated {
-            device: record.clone(),
+        self.mark_dirty();
+        self.broadcast_ui(&UiEvent::DeviceUpdated {
+            device: Box::new(record.clone()),
         });
-        record
+        Ok(record)
     }
 
     pub fn has_newer_binary(&self, arch: &str, agent_sha256: Option<&str>) -> bool {
@@ -245,7 +296,10 @@ impl AppState {
         })
     }
 
-    pub async fn dispatch_manual_update(&self, device_id: &str) -> Result<(String, String), String> {
+    pub async fn dispatch_manual_update(
+        &self,
+        device_id: &str,
+    ) -> Result<(String, String), String> {
         let dev = self
             .get_device(device_id)
             .ok_or_else(|| format!("device '{device_id}' not found"))?;
@@ -262,7 +316,11 @@ impl AppState {
         self.send_frame(device_id, &frame).await?;
         Ok((
             command_id,
-            format!("pushed self-update ({}..) to {}", &server_sha[..8], dev.name),
+            format!(
+                "pushed self-update ({}..) to {}",
+                &server_sha[..8],
+                dev.name
+            ),
         ))
     }
 
@@ -282,20 +340,18 @@ impl AppState {
             }
         };
         if let Some(device) = updated {
-            let _ = self.ui_tx.send(UiEvent::DeviceUpdated { device });
+            self.broadcast_ui(&UiEvent::DeviceUpdated {
+                device: Box::new(device),
+            });
         }
     }
 
     pub fn mark_offline(&self, device_id: &str, conn_id: u64) {
         {
             let mut conns = self.connections.write().unwrap();
-            if conns
-                .get(device_id)
-                .is_some_and(|c| c.conn_id == conn_id)
-            {
+            if conns.get(device_id).is_some_and(|c| c.conn_id == conn_id) {
                 conns.remove(device_id);
             } else {
-                // Newer connection already replaced this one; don't mark offline!
                 return;
             }
         }
@@ -312,8 +368,10 @@ impl AppState {
         };
 
         if let Some(device) = updated {
-            self.persist();
-            let _ = self.ui_tx.send(UiEvent::DeviceUpdated { device });
+            self.mark_dirty();
+            self.broadcast_ui(&UiEvent::DeviceUpdated {
+                device: Box::new(device),
+            });
         }
     }
 
@@ -328,9 +386,9 @@ impl AppState {
             let mut guard = self.devices.write().unwrap();
             let dev = guard.get_mut(device_id)?;
             if let Some(n) = name {
-                let trimmed = n.trim();
+                let trimmed = clamp_str(n.trim(), 64);
                 if !trimmed.is_empty() {
-                    dev.name = trimmed.to_string();
+                    dev.name = trimmed;
                 }
             }
             if let Some(k) = kind {
@@ -342,19 +400,21 @@ impl AppState {
             dev.clone()
         };
 
-        self.persist();
-        let _ = self.ui_tx.send(UiEvent::DeviceUpdated {
-            device: updated.clone(),
+        self.flush_now();
+        self.broadcast_ui(&UiEvent::DeviceUpdated {
+            device: Box::new(updated.clone()),
         });
         Some(updated)
     }
 
     pub fn delete_device(&self, device_id: &str) -> bool {
         self.connections.write().unwrap().remove(device_id);
+        self.cert_owners.write().unwrap().remove(device_id);
+        self.last_update_push.write().unwrap().remove(device_id);
         let existed = self.devices.write().unwrap().remove(device_id).is_some();
         if existed {
-            self.persist();
-            let _ = self.ui_tx.send(UiEvent::DeviceRemoved {
+            self.flush_now();
+            self.broadcast_ui(&UiEvent::DeviceRemoved {
                 device_id: device_id.to_string(),
             });
         }
@@ -376,13 +436,29 @@ impl AppState {
             .map_err(|_| format!("device '{device_id}' stream closed"))
     }
 
-    pub fn emit_command_ack(&self, device_id: String, command_id: String, ok: bool, message: String) {
-        let _ = self.ui_tx.send(UiEvent::CommandAck {
+    pub fn emit_command_ack(
+        &self,
+        device_id: String,
+        command_id: String,
+        ok: bool,
+        message: String,
+    ) {
+        self.broadcast_ui(&UiEvent::CommandAck {
             device_id,
             command_id,
             ok,
-            message,
+            message: clamp_str(&message, 256),
         });
+    }
+
+    /// Serialize a UI event once into an SSE frame and fan out zero-copy `Bytes` to all subscribers.
+    fn broadcast_ui(&self, event: &UiEvent) {
+        if self.ui_tx.receiver_count() == 0 {
+            return;
+        }
+        if let Ok(frame) = encode_sse_frame(event) {
+            let _ = self.ui_tx.send(frame);
+        }
     }
 
     /// Wake an offline device using WoL via:
@@ -396,10 +472,9 @@ impl AppState {
         let target = self
             .get_device(target_id)
             .ok_or_else(|| format!("device '{target_id}' not found"))?;
-        let net = target
-            .network
-            .as_ref()
-            .ok_or_else(|| "device has no recorded network/MAC address for Wake-on-LAN".to_string())?;
+        let net = target.network.as_ref().ok_or_else(|| {
+            "device has no recorded network/MAC address for Wake-on-LAN".to_string()
+        })?;
         let mac = net
             .mac_address
             .clone()
@@ -421,7 +496,6 @@ impl AppState {
             }
         }
 
-        // Also fire directly from API server in case API sits on the same LAN
         if send_local_wol(&mac, broadcast_ip.as_deref()).is_ok() {
             notes.push("sent from API server LAN".to_string());
         }
@@ -445,14 +519,15 @@ impl AppState {
         let conns = self.connections.read().unwrap();
         let devices = self.devices.read().unwrap();
 
-        if let Some(pref) = preferred_relay_id {
-            if pref != target_id && conns.contains_key(pref) {
-                let name = devices
-                    .get(pref)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| pref.to_string());
-                return Some((pref.to_string(), name));
-            }
+        if let Some(pref) = preferred_relay_id
+            && pref != target_id
+            && conns.contains_key(pref)
+        {
+            let name = devices
+                .get(pref)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| pref.to_string());
+            return Some((pref.to_string(), name));
         }
 
         // Score online peers: +10 same subnet_prefix, +5 same Wi-Fi SSID, +1 any online peer
@@ -481,14 +556,79 @@ impl AppState {
         best.map(|(_, id, name)| (id, name))
     }
 
-    fn persist(&self) {
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Flush state to disk only if marked dirty (invoked periodically by background flusher).
+    pub fn flush_if_dirty(&self) {
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            self.write_store();
+        }
+    }
+
+    /// Immediately flush state to disk (used on metadata edits, deletes, startup, and shutdown).
+    pub fn flush_now(&self) {
+        self.dirty.store(false, Ordering::Release);
+        self.write_store();
+    }
+
+    fn write_store(&self) {
         let list = self.list_devices();
-        let Ok(json) = serde_json::to_vec_pretty(&list) else {
+        let Ok(json) = serde_json::to_vec(&list) else {
             return;
         };
         let tmp = self.store_path.with_extension("json.tmp");
         if fs::write(&tmp, json).is_ok() {
             let _ = fs::rename(&tmp, &self.store_path);
+        }
+    }
+}
+
+pub fn encode_sse_frame(event: &UiEvent) -> Result<Bytes, serde_json::Error> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"data: ");
+    serde_json::to_writer(&mut buf, event)?;
+    buf.extend_from_slice(b"\n\n");
+    Ok(Bytes::from(buf))
+}
+
+fn clamp_str(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+fn sanitize_telemetry(p: &mut TelemetryPayload) {
+    p.hostname = clamp_str(p.hostname.trim(), 64);
+    if p.hostname.is_empty() {
+        p.hostname = p.device_id.clone();
+    }
+    p.os = clamp_str(p.os.trim(), 96);
+    p.arch = clamp_str(p.arch.trim(), 24);
+    p.agent_version = clamp_str(p.agent_version.trim(), 32);
+    if let Some(ref mut k) = p.kernel {
+        *k = clamp_str(k.trim(), 64);
+    }
+    if let Some(ref mut m) = p.model {
+        *m = clamp_str(m.trim(), 96);
+    }
+    if let Some(ref mut n) = p.network {
+        n.local_ip = clamp_str(n.local_ip.trim(), 64);
+        n.interface = clamp_str(n.interface.trim(), 32);
+        if let Some(ref mut ssid) = n.ssid {
+            *ssid = clamp_str(ssid.trim(), 64);
+        }
+        if let Some(ref mut vpn) = n.vpn_ip {
+            *vpn = clamp_str(vpn.trim(), 64);
+        }
+    }
+    if let Some(ref mut loc) = p.location {
+        if !is_valid_coords(loc.lat, loc.lng) {
+            p.location = None;
+        } else if let Some(ref mut lbl) = loc.label {
+            *lbl = clamp_str(lbl.trim(), 128);
         }
     }
 }
@@ -504,10 +644,10 @@ fn scan_agent_binaries(dir: &Path) -> HashMap<String, (PathBuf, String)> {
         } else {
             None
         };
-        if let Some(path) = candidate {
-            if let Some(sha) = file_sha256(&path) {
-                map.insert(arch.to_string(), (path, sha));
-            }
+        if let Some(path) = candidate
+            && let Some(sha) = file_sha256(&path)
+        {
+            map.insert(arch.to_string(), (path, sha));
         }
     }
     map
@@ -527,16 +667,21 @@ fn file_sha256(path: &Path) -> Option<String> {
     Some(hasher.finalize_hex())
 }
 
+fn is_safe_wol_target(ip: Ipv4Addr) -> bool {
+    ip == Ipv4Addr::BROADCAST || ip.is_private() || ip.is_link_local()
+}
+
 fn send_local_wol(mac_str: &str, broadcast_ip: Option<&str>) -> Result<(), String> {
     let mac = parse_mac(mac_str).map_err(|e| e.to_string())?;
     let packet = build_wol_packet(mac);
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     sock.set_broadcast(true).map_err(|e| e.to_string())?;
 
-    if let Some(bcast) = broadcast_ip {
-        if let Ok(ip) = bcast.parse::<Ipv4Addr>() {
-            let _ = sock.send_to(&packet, SocketAddrV4::new(ip, 9));
-        }
+    if let Some(bcast) = broadcast_ip
+        && let Ok(ip) = bcast.parse::<Ipv4Addr>()
+        && is_safe_wol_target(ip)
+    {
+        let _ = sock.send_to(&packet, SocketAddrV4::new(ip, 9));
     }
     sock.send_to(&packet, SocketAddrV4::new(Ipv4Addr::BROADCAST, 9))
         .map_err(|e| e.to_string())?;

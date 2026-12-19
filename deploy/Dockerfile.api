@@ -7,11 +7,13 @@ COPY shared/ ./shared/
 COPY api/ ./api/
 COPY agent/ ./agent/
 COPY scripts/ ./scripts/
-ENV RUSTFLAGS="-C target-feature=+crt-static"
-RUN cargo build --release --workspace && \
-    mkdir -p /binaries /data && \
-    ARCH="$(uname -m)" && \
-    cp /src/target/release/control-agent "/binaries/control-agent-linux-${ARCH}" && \
+RUN set -eu; \
+    ARCH="$(uname -m)"; \
+    TARGET="${ARCH}-unknown-linux-musl"; \
+    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --workspace --target "${TARGET}"; \
+    mkdir -p /src/target/release /binaries /data; \
+    cp "/src/target/${TARGET}/release/control-api" /src/target/release/control-api; \
+    cp "/src/target/${TARGET}/release/control-agent" "/binaries/control-agent-linux-${ARCH}"; \
     chown 65532:65532 /data
 
 FROM scratch

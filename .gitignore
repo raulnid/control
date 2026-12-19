@@ -1,7 +1,21 @@
-/target
-/data
-/ui/node_modules
-/ui/dist
-*.tsbuildinfo
+# Rust
+/target/
+**/*.rs.bk
+
+# Runtime data & local secrets
+/data/
 *.tmp
+.env
+.env.*
+*.pem
+*.key
+*.crt
+
+# Web UI
+/ui/node_modules/
+/ui/dist/
+*.tsbuildinfo
+
+# OS / Editor
 .DS_Store
+Thumbs.db

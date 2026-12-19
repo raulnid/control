@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
@@ -64,7 +64,7 @@ interface DeviceInspectorProps {
   onCopy: (label: string, value: string) => void;
 }
 
-export function DeviceInspector({
+export const DeviceInspector = memo(function DeviceInspector({
   device,
   allDevices,
   nowMs,
@@ -815,7 +815,7 @@ export function DeviceInspector({
       </motion.div>
     </motion.aside>
   );
-}
+});
 
 function ResourceBar({
   icon,

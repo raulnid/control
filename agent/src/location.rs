@@ -9,6 +9,9 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+/// Maximum response body size accepted from external geolocation endpoints (32 KiB).
+const MAX_GEO_RESPONSE_BYTES: u64 = 32 * 1024;
+
 pub fn resolve_location(cfg: &Config) -> Option<LocationInfo> {
     if let Some((lat, lng, label)) = &cfg.static_location {
         return Some(LocationInfo {
@@ -27,10 +30,10 @@ pub fn resolve_location(cfg: &Config) -> Option<LocationInfo> {
         return Some(os_loc);
     }
 
-    if !cfg.disable_wps {
-        if let Some(wps_loc) = fetch_wps_location(&cfg.wps_url) {
-            return Some(wps_loc);
-        }
+    if !cfg.disable_wps
+        && let Some(wps_loc) = fetch_wps_location(&cfg.wps_url)
+    {
+        return Some(wps_loc);
     }
 
     if cfg.disable_ip_geo {
@@ -40,6 +43,12 @@ pub fn resolve_location(cfg: &Config) -> Option<LocationInfo> {
 }
 
 fn fetch_wps_location(wps_url: &str) -> Option<LocationInfo> {
+    let (is_https, host, port, path) = parse_simple_url(wps_url)?;
+    // Never transmit nearby Wi-Fi BSSIDs over plaintext HTTP to non-loopback hosts
+    if !is_https && !is_loopback_host(&host) {
+        return None;
+    }
+
     let aps = platform::scan_wifi_aps();
     if aps.len() < 2 {
         return None;
@@ -64,11 +73,10 @@ fn fetch_wps_location(wps_url: &str) -> Option<LocationInfo> {
     }
     body.push_str("]}");
 
-    let (is_https, host, port, path) = parse_simple_url(wps_url)?;
     let req = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
-         User-Agent: control-agent/{} (homelab-wps)\r\n\
+         User-Agent: control-agent/{} (wps)\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
@@ -79,13 +87,19 @@ fn fetch_wps_location(wps_url: &str) -> Option<LocationInfo> {
     let resp_body = http_oneshot(is_https, &host, port, req.as_bytes())?;
     let lat = json_f64(&resp_body, "lat")?;
     let lng = json_f64(&resp_body, "lng")?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+        return None;
+    }
     let acc = json_f64(&resp_body, "accuracy").map(|v| v as f32);
-    if acc.is_some_and(|a| a > 5000.0) {
+    if acc.is_some_and(|a| a > 5000.0 || a < 0.0) {
         return None;
     }
 
     let label = match acc {
-        Some(a) => format!("Wi-Fi Positioning ({ap_count} APs · ±{}m)", a.round() as u32),
+        Some(a) => format!(
+            "Wi-Fi Positioning ({ap_count} APs · ±{}m)",
+            a.round() as u32
+        ),
         None => format!("Wi-Fi Positioning ({ap_count} APs)"),
     };
 
@@ -99,29 +113,40 @@ fn fetch_wps_location(wps_url: &str) -> Option<LocationInfo> {
     })
 }
 
+/// HTTPS-only IP geolocation fallback (`get.geojs.io`, ~260-byte JSON, zero API key).
 fn fetch_ip_geolocation() -> Option<LocationInfo> {
     let req = concat!(
-        "GET /json/?fields=status,lat,lon,city,regionName,country HTTP/1.1\r\n",
-        "Host: ip-api.com\r\n",
-        "User-Agent: control-agent/0.1\r\n",
+        "GET /v1/ip/geo.json HTTP/1.1\r\n",
+        "Host: get.geojs.io\r\n",
+        "User-Agent: control-agent/",
+        env!("CARGO_PKG_VERSION"),
+        "\r\n",
+        "Accept: application/json\r\n",
         "Connection: close\r\n\r\n"
     );
-    let body = http_oneshot(false, "ip-api.com", 80, req.as_bytes())?;
-    if json_str(&body, "status").as_deref() != Some("success") {
+    let body = http_oneshot(true, "get.geojs.io", 443, req.as_bytes())?;
+    let lat = json_f64(&body, "latitude")?;
+    let lng = json_f64(&body, "longitude")?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
         return None;
     }
-    let lat = json_f64(&body, "lat")?;
-    let lng = json_f64(&body, "lon")?;
     let label = [
         json_str(&body, "city"),
-        json_str(&body, "regionName"),
+        json_str(&body, "region"),
         json_str(&body, "country"),
     ]
     .into_iter()
     .flatten()
     .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(", ");
+    .fold(String::new(), |mut acc, part| {
+        if !acc.is_empty() && !acc.eq_ignore_ascii_case(&part) {
+            acc.push_str(", ");
+            acc.push_str(&part);
+        } else if acc.is_empty() {
+            acc.push_str(&part);
+        }
+        acc
+    });
 
     Some(LocationInfo {
         lat,
@@ -147,12 +172,14 @@ fn http_oneshot(is_https: bool, host: &str, port: u16, req: &[u8]) -> Option<Str
         let mut tls_stream = StreamOwned::new(conn, tcp);
         tls_stream.write_all(req).ok()?;
         tls_stream.flush().ok()?;
-        let _ = tls_stream.read_to_end(&mut raw);
+        let _ = tls_stream
+            .take(MAX_GEO_RESPONSE_BYTES)
+            .read_to_end(&mut raw);
     } else {
         let mut tcp = tcp;
         tcp.write_all(req).ok()?;
         tcp.flush().ok()?;
-        let _ = tcp.read_to_end(&mut raw);
+        let _ = tcp.take(MAX_GEO_RESPONSE_BYTES).read_to_end(&mut raw);
     }
 
     let text = String::from_utf8_lossy(&raw);
@@ -162,7 +189,10 @@ fn http_oneshot(is_https: bool, host: &str, port: u16, req: &[u8]) -> Option<Str
         return None;
     }
 
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         decode_chunked_body(body)
     } else {
         Some(body.to_string())
@@ -177,7 +207,7 @@ fn decode_chunked_body(mut s: &str) -> Option<String> {
         if size == 0 {
             break;
         }
-        if rest.len() < size {
+        if rest.len() < size || out.len().saturating_add(size) > MAX_GEO_RESPONSE_BYTES as usize {
             return None;
         }
         out.push_str(&rest[..size]);
@@ -186,13 +216,21 @@ fn decode_chunked_body(mut s: &str) -> Option<String> {
     Some(out)
 }
 
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Parse an `http://` or `https://` URL into `(is_https, host, port, path)`.
+/// Supports bracketed IPv6 hosts (`[::1]:8080`) and rejects control characters / CRLF.
 pub fn parse_simple_url(url: &str) -> Option<(bool, String, u16, String)> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
     } else {
-        return None;
+        let r = url.strip_prefix("http://")?;
+        (false, r)
     };
 
     let (authority, path) = match rest.find('/') {
@@ -200,13 +238,59 @@ pub fn parse_simple_url(url: &str) -> Option<(bool, String, u16, String)> {
         None => (rest, "/".to_string()),
     };
 
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()?),
-        None => (authority.to_string(), if is_https { 443 } else { 80 }),
+    let default_port = if is_https { 443 } else { 80 };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &after_open[..close];
+        let rem = &after_open[close + 1..];
+        let port = if rem.is_empty() {
+            default_port
+        } else {
+            rem.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (host.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()?),
+            None => (authority.to_string(), default_port),
+        }
     };
 
-    if host.is_empty() {
+    if host.is_empty() || host.contains('@') {
         return None;
     }
     Some((is_https, host, port, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_urls_and_rejects_crlf() {
+        assert_eq!(
+            parse_simple_url("https://agent.control.example.com/api/v1/agent/stream"),
+            Some((
+                true,
+                "agent.control.example.com".into(),
+                443,
+                "/api/v1/agent/stream".into()
+            ))
+        );
+        assert_eq!(
+            parse_simple_url("http://[::1]:8080/health"),
+            Some((false, "::1".into(), 8080, "/health".into()))
+        );
+        assert_eq!(
+            parse_simple_url("https://evil.com/path\r\nX-Header: 1"),
+            None
+        );
+        assert_eq!(parse_simple_url("ftp://example.com/file"), None);
+    }
+
+    #[test]
+    fn decodes_chunked_body() {
+        let body = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(body).as_deref(), Some("hello world"));
+    }
 }

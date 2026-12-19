@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Control Agent Installer & Uninstaller for Linux (systemd)
 # Usage:
-#   curl -fsSL https://control.xzr.es/install.sh | sudo bash -s -- --step-token <OTT> --enable-wol --watchdog
-#   sudo ./scripts/install-agent.sh --server https://agent.control.xzr.es --tls-cert ... --tls-key ... --tls-ca ...
-#   curl -fsSL https://control.xzr.es/install.sh | sudo bash -s -- --uninstall
+#   curl -fsSL https://control.example.com/install.sh | sudo bash -s -- --step-token <OTT> --enable-wol --watchdog
+#   sudo ./scripts/install-agent.sh --server https://agent.control.example.com --tls-cert ... --tls-key ... --tls-ca ...
+#   curl -fsSL https://control.example.com/install.sh | sudo bash -s -- --uninstall
 
 DEFAULT_SERVER="__CONTROL_DEFAULT_SERVER__"
 if [[ "$DEFAULT_SERVER" == __CONTROL_DEFAULT_* ]]; then
@@ -17,7 +17,18 @@ if [[ "$DOWNLOAD_SERVER" == __CONTROL_DOWNLOAD_* ]]; then
   DOWNLOAD_SERVER=""
 fi
 
+DEFAULT_STEP_CA="__CONTROL_DEFAULT_STEP_CA__"
+if [[ "$DEFAULT_STEP_CA" == __CONTROL_DEFAULT_* ]]; then
+  DEFAULT_STEP_CA="https://ca.example.com"
+fi
+
+DEFAULT_DEVICE_DOMAIN="__CONTROL_DEFAULT_DEVICE_DOMAIN__"
+if [[ "$DEFAULT_DEVICE_DOMAIN" == __CONTROL_DEFAULT_* ]]; then
+  DEFAULT_DEVICE_DOMAIN="devices.local"
+fi
+
 SERVER_URL="${CONTROL_SERVER:-$DEFAULT_SERVER}"
+DOWNLOAD_SERVER="${CONTROL_DOWNLOAD_SERVER:-$DOWNLOAD_SERVER}"
 DEVICE_ID="${CONTROL_DEVICE_ID:-}"
 STATIC_LOCATION="${CONTROL_LOCATION:-}"
 BINARY_PATH=""
@@ -27,7 +38,7 @@ TLS_CERT="${CONTROL_TLS_CERT:-}"
 TLS_KEY="${CONTROL_TLS_KEY:-}"
 TLS_CA="${CONTROL_TLS_CA:-}"
 STEP_TOKEN="${CONTROL_STEP_TOKEN:-}"
-STEP_CA_URL="${CONTROL_STEP_CA_URL:-https://ca.xzr.es}"
+STEP_CA_URL="${CONTROL_STEP_CA_URL:-$DEFAULT_STEP_CA}"
 STEP_SUBJECT="${CONTROL_STEP_SUBJECT:-}"
 ENABLE_WOL="0"
 ENABLE_WATCHDOG="0"
@@ -45,19 +56,19 @@ WATCHDOG_SYSCTL_FILE="/etc/sysctl.d/99-control-crash-recovery.conf"
 WATCHDOG_SYSTEMD_FILE="/etc/systemd/system.conf.d/99-control-watchdog.conf"
 
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 control-agent installer
 
 OPTIONS:
-  -s, --server <URL>       Control agent endpoint URL (e.g. https://agent.control.xzr.es)
+  -s, --server <URL>       Control agent endpoint URL (e.g. https://agent.control.example.com)
       --binary <PATH>      Path to a pre-built control-agent binary
       --device-id <ID>     Override auto-generated device ID
       --location <L,L[,N]> Static lat,lng[,label] for fixed wired servers
       --no-ip-geo          Disable IP geolocation fallback
       --dry-run-power      Log shutdown/reboot/suspend instead of executing
       --step-token <OTT>   Enroll mTLS client cert from step-ca using a one-time token
-      --step-ca-url <URL>  step-ca URL [default: https://ca.xzr.es]
-      --step-subject <CN>  Client cert CN/SAN [default: <hostname>.devices.xzr.es]
+      --step-ca-url <URL>  step-ca URL [default: ${DEFAULT_STEP_CA}]
+      --step-subject <CN>  Client cert CN/SAN [default: <hostname>.${DEFAULT_DEVICE_DOMAIN}]
       --tls-cert <PATH>    Existing client mTLS certificate PEM
       --tls-key <PATH>     Existing client mTLS private key PEM
       --tls-ca <PATH>      Existing CA root certificate PEM
@@ -71,6 +82,24 @@ EOF
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { printf '\033[1;32m✓\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+validate_url() {
+  local label="$1" val="$2"
+  [[ "$val" =~ ^https?://[A-Za-z0-9._:\[\]-]+(/[A-Za-z0-9._~:/?#\[\]@!\$&\'\(\)\*\+,;=-]*)?$ ]] \
+    || err "Invalid ${label} URL: ${val}"
+  [[ "$val" != *\"* && "$val" != *\'* && "$val" != *\`* && "$val" != *\$* ]] \
+    || err "Unsafe characters in ${label} URL"
+}
+
+validate_safe_token() {
+  local label="$1" val="$2"
+  [[ "$val" =~ ^[A-Za-z0-9._-]+$ ]] || err "Invalid characters in ${label}"
+}
+
+validate_no_newlines() {
+  local label="$1" val="$2"
+  [[ "$val" != *$'\n'* && "$val" != *$'\r'* ]] || err "Invalid control characters in ${label}"
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -117,11 +146,20 @@ if [[ "$UNINSTALL" == "1" ]]; then
 fi
 
 if [[ -z "$SERVER_URL" ]]; then
-  err "Missing --server <URL> (e.g. sudo $0 --server https://agent.control.xzr.es)"
+  err "Missing --server <URL> (e.g. sudo $0 --server https://agent.control.example.com)"
 fi
 SERVER_URL="${SERVER_URL%/}"
+validate_url "--server" "$SERVER_URL"
+
 DL_BASE="${DOWNLOAD_SERVER:-$SERVER_URL}"
 DL_BASE="${DL_BASE%/}"
+validate_url "download server" "$DL_BASE"
+
+[[ -n "$DEVICE_ID" ]]       && validate_safe_token "--device-id" "$DEVICE_ID"
+[[ -n "$STATIC_LOCATION" ]] && validate_no_newlines "--location" "$STATIC_LOCATION"
+[[ -n "$TLS_CERT" ]]        && validate_no_newlines "--tls-cert" "$TLS_CERT"
+[[ -n "$TLS_KEY" ]]         && validate_no_newlines "--tls-key" "$TLS_KEY"
+[[ -n "$TLS_CA" ]]          && validate_no_newlines "--tls-ca" "$TLS_CA"
 
 RAW_ARCH="$(uname -m)"
 case "$RAW_ARCH" in
@@ -156,8 +194,12 @@ elif [[ -n "$REPO_ROOT" && -x "$REPO_ROOT/target/release/control-agent" ]]; then
 else
   DOWNLOAD_URL="${DL_BASE}/downloads/control-agent-linux-${ARCH}"
   TMP_BIN="$(mktemp /tmp/control-agent.XXXXXX)"
+  chmod 0600 "$TMP_BIN"
   log "Downloading control-agent (${ARCH}) from ${DOWNLOAD_URL}..."
   if command -v curl >/dev/null 2>&1 && curl -fsSL "$DOWNLOAD_URL" -o "$TMP_BIN" && [[ -s "$TMP_BIN" ]]; then
+    # Verify downloaded payload is a genuine Linux ELF executable
+    MAGIC="$(head -c 4 "$TMP_BIN" | od -An -tx1 | tr -d ' \n')"
+    [[ "$MAGIC" == "7f454c46" ]] || err "Downloaded file from ${DOWNLOAD_URL} is not a valid ELF binary."
     SRC_BIN="$TMP_BIN"
   elif [[ -n "$REPO_ROOT" ]] && command -v cargo >/dev/null 2>&1; then
     log "Remote binary unavailable; compiling locally with cargo..."
@@ -169,9 +211,8 @@ else
 fi
 
 # Optional step-ca mTLS client certificate enrollment + auto-renewal timer
-# Uses pure openssl + curl against step-ca's /1.0/sign and /1.0/renew APIs (NO step-cli required!)
+# Uses pure openssl + curl against step-ca's /1.0/sign and /1.0/renew APIs (NO step-cli required)
 extract_step_chain() {
-  # Extract "crt" and "ca" PEM strings from step-ca JSON response without jq/python
   local json="$1"
   local out="$2"
   local crt ca
@@ -190,8 +231,20 @@ extract_step_chain() {
 if [[ -n "$STEP_TOKEN" ]]; then
   command -v openssl >/dev/null 2>&1 || err "'openssl' is required for --step-token enrollment."
   command -v curl >/dev/null 2>&1 || err "'curl' is required for --step-token enrollment."
-  HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"
-  SUBJECT="${STEP_SUBJECT:-${HOST_SHORT}.devices.xzr.es}"
+
+  STEP_CA_URL="${STEP_CA_URL%/}"
+  validate_url "--step-ca-url" "$STEP_CA_URL"
+  validate_safe_token "--step-token" "$STEP_TOKEN"
+
+  if [[ -n "$STEP_SUBJECT" ]]; then
+    SUBJECT="$STEP_SUBJECT"
+  else
+    HOST_RAW="$(hostname -s 2>/dev/null || uname -n 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo device)"
+    HOST_SHORT="$(printf '%s' "${HOST_RAW%%.*}" | tr '[:upper:]' '[:lower:]')"
+    SUBJECT="${HOST_SHORT}.${DEFAULT_DEVICE_DOMAIN}"
+  fi
+  validate_safe_token "--step-subject" "$SUBJECT"
+
   mkdir -p "$CERT_DIR"
   chmod 0750 "$CERT_DIR"
 
@@ -200,8 +253,9 @@ if [[ -n "$STEP_TOKEN" ]]; then
   TLS_KEY="${CERT_DIR}/client.key"
 
   if [[ ! -s "$TLS_CA" ]]; then
-    log "Fetching Homelab Root CA from ${STEP_CA_URL}..."
+    log "Fetching CA root certificate from ${STEP_CA_URL}..."
     curl -fsSL "${STEP_CA_URL}/roots.pem" -o "$TLS_CA"
+    openssl x509 -in "$TLS_CA" -noout >/dev/null 2>&1 || err "Invalid root CA PEM returned from ${STEP_CA_URL}/roots.pem"
     chmod 0644 "$TLS_CA"
   fi
 
@@ -221,34 +275,37 @@ if [[ -n "$STEP_TOKEN" ]]; then
   ok "Enrolled 30-day mTLS certificate at ${TLS_CERT}"
 
   log "Installing systemd auto-renewal timer (every 12h, renews when <7d left)..."
-  cat > "$RENEW_BIN" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-CERT="${TLS_CERT}"
-KEY="${TLS_KEY}"
-CA="${TLS_CA}"
-CA_URL="${STEP_CA_URL}"
+  {
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf '%s\n' 'set -euo pipefail'
+    printf 'CERT=%q\n' "$TLS_CERT"
+    printf 'KEY=%q\n' "$TLS_KEY"
+    printf 'CA=%q\n' "$TLS_CA"
+    printf 'CA_URL=%q\n' "$STEP_CA_URL"
+    cat <<'RENEW_EOF'
 
 # Skip renewal if more than 7 days (604800s) remain
-if openssl x509 -checkend 604800 -noout -in "\$CERT" >/dev/null 2>&1; then
+if openssl x509 -checkend 604800 -noout -in "$CERT" >/dev/null 2>&1; then
   exit 0
 fi
 
-RESP="\$(curl -fsSL -X POST --cert "\$CERT" --key "\$KEY" --cacert "\$CA" "\${CA_URL}/1.0/renew")"
-CRT="\$(printf '%s' "\$RESP" | sed -n 's/.*"crt"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
-CHAIN_CA="\$(printf '%s' "\$RESP" | sed -n 's/.*"ca"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
-[[ -n "\$CRT" ]] || { echo "renew failed: empty crt" >&2; exit 1; }
+RESP="$(curl -fsSL -X POST --cert "$CERT" --key "$KEY" --cacert "$CA" "${CA_URL}/1.0/renew")"
+CRT="$(printf '%s' "$RESP" | sed -n 's/.*"crt"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+CHAIN_CA="$(printf '%s' "$RESP" | sed -n 's/.*"ca"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+[[ -n "$CRT" ]] || { echo "renew failed: empty crt" >&2; exit 1; }
 
-TMP="\$(mktemp)"
-trap 'rm -f "\$TMP"' EXIT
+TMP="$(mktemp)"
+chmod 0600 "$TMP"
+trap 'rm -f "$TMP"' EXIT
 {
-  printf '%b\\n' "\$CRT"
-  [[ -n "\$CHAIN_CA" ]] && printf '%b\\n' "\$CHAIN_CA"
-} > "\$TMP"
-openssl x509 -in "\$TMP" -noout
-install -m 0640 "\$TMP" "\$CERT"
+  printf '%b\n' "$CRT"
+  [[ -n "$CHAIN_CA" ]] && printf '%b\n' "$CHAIN_CA"
+} > "$TMP"
+openssl x509 -in "$TMP" -noout
+install -m 0640 "$TMP" "$CERT"
 systemctl try-restart control-agent
-EOF
+RENEW_EOF
+  } > "$RENEW_BIN"
   chmod 0755 "$RENEW_BIN"
 
   cat > "$RENEW_SVC_FILE" <<EOF
@@ -274,7 +331,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 elif [[ -z "$TLS_CERT" && -s "${CERT_DIR}/client.crt" && -s "${CERT_DIR}/client.key" && -s "${CERT_DIR}/root_ca.crt" ]]; then
-  # Preserve existing enrolled step-ca certs across upgrades!
+  # Preserve existing enrolled step-ca certs across upgrades
   TLS_CERT="${CERT_DIR}/client.crt"
   TLS_KEY="${CERT_DIR}/client.key"
   TLS_CA="${CERT_DIR}/root_ca.crt"
@@ -293,14 +350,14 @@ install -m 0755 "$SRC_BIN" "$INSTALL_BIN"
 log "Writing environment config to $ENV_FILE"
 {
   echo "# Generated by control-agent installer"
-  echo "CONTROL_SERVER=${SERVER_URL}"
-  [[ -n "$DEVICE_ID" ]]       && echo "CONTROL_DEVICE_ID=${DEVICE_ID}"
-  [[ -n "$STATIC_LOCATION" ]] && echo "CONTROL_LOCATION=${STATIC_LOCATION}"
-  [[ -n "$NO_IP_GEO" ]]       && echo "CONTROL_NO_IP_GEO=${NO_IP_GEO}"
-  [[ -n "$DRY_RUN_POWER" ]]   && echo "CONTROL_DRY_RUN_POWER=${DRY_RUN_POWER}"
-  [[ -n "$TLS_CERT" ]]        && echo "CONTROL_TLS_CERT=${TLS_CERT}"
-  [[ -n "$TLS_KEY" ]]         && echo "CONTROL_TLS_KEY=${TLS_KEY}"
-  [[ -n "$TLS_CA" ]]          && echo "CONTROL_TLS_CA=${TLS_CA}"
+  printf 'CONTROL_SERVER=%s\n' "$SERVER_URL"
+  [[ -n "$DEVICE_ID" ]]       && printf 'CONTROL_DEVICE_ID=%s\n' "$DEVICE_ID"
+  [[ -n "$STATIC_LOCATION" ]] && printf 'CONTROL_LOCATION=%s\n' "$STATIC_LOCATION"
+  [[ -n "$NO_IP_GEO" ]]       && printf 'CONTROL_NO_IP_GEO=%s\n' "$NO_IP_GEO"
+  [[ -n "$DRY_RUN_POWER" ]]   && printf 'CONTROL_DRY_RUN_POWER=%s\n' "$DRY_RUN_POWER"
+  [[ -n "$TLS_CERT" ]]        && printf 'CONTROL_TLS_CERT=%s\n' "$TLS_CERT"
+  [[ -n "$TLS_KEY" ]]         && printf 'CONTROL_TLS_KEY=%s\n' "$TLS_KEY"
+  [[ -n "$TLS_CA" ]]          && printf 'CONTROL_TLS_CA=%s\n' "$TLS_CA"
   [[ "$ENABLE_WATCHDOG" == "1" ]] && echo "CONTROL_LOCK_MEMORY=true"
 } > "$ENV_FILE"
 chmod 0640 "$ENV_FILE"
@@ -320,7 +377,7 @@ Restart=always
 RestartSec=2
 
 # Crash-resilient priority & OOM immunity:
-# Locked in physical RAM (<1 MB via mlockall), immune to OOM killer,
+# Locked in physical RAM (~1.8 MiB via mlockall), immune to OOM killer,
 # and scheduled ahead of runaway CPU/IO loads so Force Reboot works even when wedged.
 MemoryMax=24M
 TasksMax=16
@@ -331,9 +388,16 @@ CPUWeight=10000
 IOSchedulingClass=realtime
 IOSchedulingPriority=0
 
+# Sandbox hardening while preserving systemctl, SysRq, reboot(2), and atomic self-update
 NoNewPrivileges=no
 PrivateTmp=true
 ProtectHome=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

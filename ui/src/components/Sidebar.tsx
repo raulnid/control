@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Battery,
@@ -40,7 +40,7 @@ interface SidebarProps {
   onOpenAdd: () => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   devices,
   selectedId,
   connected,
@@ -353,4 +353,4 @@ export function Sidebar({
       </AnimatePresence>
     </div>
   );
-}
+});

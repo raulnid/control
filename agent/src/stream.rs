@@ -1,10 +1,10 @@
 //! Zero-async full-duplex HTTP/1.1 chunked streaming transport using `std::net::TcpStream`,
-//! synchronous `rustls`, and `libc::poll()` (~0% idle CPU, sub-MB RAM).
+//! synchronous `rustls`, and `libc::poll()` (~0% idle CPU, sub-2 MiB RAM).
 
 use crate::config::Config;
 use crate::json::{
-    DeviceKind, LocationInfo, ServerFrame, TelemetryPayload, encode_command_result,
-    encode_heartbeat, encode_telemetry_frame, parse_server_frame,
+    DeviceKind, LocationInfo, ServerFrame, TelemetryPayload, encode_command_result_into,
+    encode_heartbeat_into, encode_telemetry_frame_into, parse_server_frame,
 };
 use crate::location::{self, parse_simple_url};
 use crate::platform;
@@ -12,12 +12,16 @@ use crate::tls;
 use crate::updater;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+const MAX_SERVER_FRAME_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 
 pub struct AgentState {
     pub device_id: String,
@@ -29,7 +33,7 @@ pub struct AgentState {
     pub default_kind: DeviceKind,
     pub cached_location: Option<LocationInfo>,
     pub last_location_fetch: Option<Instant>,
-    pub last_network_key: Option<String>,
+    pub last_network_hash: u64,
     pub tls_config: Option<Arc<ClientConfig>>,
 }
 
@@ -60,7 +64,7 @@ impl AgentState {
             default_kind,
             cached_location: None,
             last_location_fetch: None,
-            last_network_key: None,
+            last_network_hash: 0,
             tls_config,
         })
     }
@@ -70,16 +74,15 @@ impl AgentState {
         let battery = platform::collect_battery();
         let footprint = platform::collect_footprint();
 
-        let net_key = network.as_ref().map(|n| {
-            format!(
-                "{}:{}:{}",
-                n.interface,
-                n.local_ip,
-                n.ssid.as_deref().unwrap_or("")
-            )
-        });
-        let network_changed = net_key != self.last_network_key;
-        self.last_network_key = net_key;
+        let mut nh = Fnv1a::new();
+        if let Some(ref n) = network {
+            nh.str(&n.interface);
+            nh.str(&n.local_ip);
+            nh.opt_str(n.ssid.as_deref());
+        }
+        let net_hash = nh.finish();
+        let network_changed = net_hash != self.last_network_hash;
+        self.last_network_hash = net_hash;
 
         let location_stale = self
             .last_location_fetch
@@ -111,12 +114,40 @@ impl AgentState {
     }
 }
 
+/// Reusable scratch buffers to send HTTP/1.1 chunks in a single syscall with zero per-tick allocations.
+struct TxScratch {
+    frame_buf: String,
+    chunk_buf: String,
+}
+
+impl TxScratch {
+    fn new() -> Self {
+        Self {
+            frame_buf: String::with_capacity(1024),
+            chunk_buf: String::with_capacity(1088),
+        }
+    }
+
+    fn send_frame(&mut self, transport: &mut Transport) -> Result<(), String> {
+        if self.frame_buf.is_empty() {
+            return Ok(());
+        }
+        self.chunk_buf.clear();
+        let _ = write!(self.chunk_buf, "{:x}\r\n", self.frame_buf.len());
+        self.chunk_buf.push_str(&self.frame_buf);
+        self.chunk_buf.push_str("\r\n");
+        transport
+            .write_all_blocking(self.chunk_buf.as_bytes())
+            .map_err(|e| format!("write chunk: {e}"))
+    }
+}
+
 /// Thin wrapper over plain `TcpStream` or synchronous `rustls::ClientConnection` + `TcpStream`.
 enum Transport {
     Plain(TcpStream),
     Tls {
         sock: TcpStream,
-        conn: ClientConnection,
+        conn: Box<ClientConnection>,
     },
 }
 
@@ -164,7 +195,6 @@ impl Transport {
         match self {
             Self::Plain(s) => s.read(out),
             Self::Tls { sock, conn } => {
-                // First drain any plaintext already decrypted inside rustls
                 match conn.reader().read(out) {
                     Ok(n) if n > 0 => return Ok(n),
                     Ok(0) => return Ok(0),
@@ -173,14 +203,12 @@ impl Transport {
                     _ => {}
                 }
 
-                // Pull fresh ciphertext from socket
                 match conn.read_tls(sock) {
-                    Ok(0) => return Ok(0),
+                    Ok(0) => Ok(0),
                     Ok(_) => {
                         let io_state = conn
                             .process_new_packets()
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        // Flush any TLS alerts/key-updates if rustls queued writes
                         if conn.wants_write() {
                             let _ = flush_tls_writes(sock, conn);
                         }
@@ -224,23 +252,56 @@ fn flush_tls_writes(sock: &mut TcpStream, conn: &mut ClientConnection) -> io::Re
     Ok(())
 }
 
-fn write_http_chunk(t: &mut Transport, payload: &str) -> Result<(), String> {
-    if payload.is_empty() {
-        return Ok(());
+/// Enable OS-level TCP keepalive so silent NAT/Wi-Fi drops are detected quickly.
+#[cfg(target_os = "linux")]
+fn configure_tcp_keepalive(sock: &TcpStream) {
+    let fd = sock.as_raw_fd();
+    let one: libc::c_int = 1;
+    let idle: libc::c_int = 30;
+    let intvl: libc::c_int = 10;
+    let cnt: libc::c_int = 3;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            (&idle as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            (&intvl as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            (&cnt as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
-    let header = format!("{:x}\r\n", payload.len());
-    t.write_all_blocking(header.as_bytes())
-        .map_err(|e| format!("write chunk header: {e}"))?;
-    t.write_all_blocking(payload.as_bytes())
-        .map_err(|e| format!("write chunk payload: {e}"))?;
-    t.write_all_blocking(b"\r\n")
-        .map_err(|e| format!("write chunk trailer: {e}"))
 }
 
-/// Incremental HTTP/1.1 chunked response decoder producing complete NDJSON lines.
+#[cfg(not(target_os = "linux"))]
+fn configure_tcp_keepalive(_sock: &TcpStream) {}
+
+/// Cursor-based incremental HTTP/1.1 chunked response decoder producing complete NDJSON lines.
+/// Enforces `MAX_SERVER_FRAME_BYTES` before appending to prevent unbounded memory growth.
 struct ChunkLineReader {
     raw: Vec<u8>,
+    raw_pos: usize,
     line_buf: Vec<u8>,
+    line_pos: usize,
     chunked: bool,
     chunk_remaining: usize,
     expect_crlf: bool,
@@ -248,47 +309,65 @@ struct ChunkLineReader {
 }
 
 impl ChunkLineReader {
-    fn new(chunked: bool, initial_body: &[u8]) -> Self {
+    fn new(chunked: bool, initial_body: &[u8]) -> Result<Self, String> {
         let mut r = Self {
             raw: Vec::with_capacity(512),
+            raw_pos: 0,
             line_buf: Vec::with_capacity(512),
+            line_pos: 0,
             chunked,
             chunk_remaining: 0,
             expect_crlf: false,
             eof: false,
         };
-        r.push_raw(initial_body);
-        r
+        r.push_raw(initial_body)?;
+        Ok(r)
     }
 
-    fn push_raw(&mut self, data: &[u8]) {
+    fn push_raw(&mut self, data: &[u8]) -> Result<(), String> {
         if self.chunked {
+            self.compact_raw();
+            if self.raw.len() - self.raw_pos + data.len() > MAX_SERVER_FRAME_BYTES {
+                return Err("chunked transport buffer exceeded 64 KiB".to_string());
+            }
             self.raw.extend_from_slice(data);
-            self.decode_chunks();
+            self.decode_chunks()?;
         } else {
+            self.compact_lines();
+            if self.line_buf.len() - self.line_pos + data.len() > MAX_SERVER_FRAME_BYTES {
+                return Err("server frame exceeded 64 KiB".to_string());
+            }
             self.line_buf.extend_from_slice(data);
         }
+        Ok(())
     }
 
-    fn decode_chunks(&mut self) {
+    fn decode_chunks(&mut self) -> Result<(), String> {
         loop {
+            let unread = &self.raw[self.raw_pos..];
             if self.expect_crlf {
-                if self.raw.len() < 2 {
-                    return;
+                if unread.len() < 2 {
+                    return Ok(());
                 }
-                if &self.raw[..2] == b"\r\n" {
-                    self.raw.drain(..2);
+                if &unread[..2] == b"\r\n" {
+                    self.raw_pos += 2;
                 }
                 self.expect_crlf = false;
+                continue;
             }
 
             if self.chunk_remaining > 0 {
-                let take = self.chunk_remaining.min(self.raw.len());
+                let take = self.chunk_remaining.min(unread.len());
                 if take == 0 {
-                    return;
+                    return Ok(());
                 }
-                self.line_buf.extend_from_slice(&self.raw[..take]);
-                self.raw.drain(..take);
+                self.compact_lines();
+                if self.line_buf.len() - self.line_pos + take > MAX_SERVER_FRAME_BYTES {
+                    return Err("server frame exceeded 64 KiB".to_string());
+                }
+                self.line_buf
+                    .extend_from_slice(&self.raw[self.raw_pos..self.raw_pos + take]);
+                self.raw_pos += take;
                 self.chunk_remaining -= take;
                 if self.chunk_remaining == 0 {
                     self.expect_crlf = true;
@@ -296,25 +375,61 @@ impl ChunkLineReader {
                 continue;
             }
 
-            let Some(pos) = find_crlf(&self.raw) else {
-                return;
+            let Some(pos) = find_crlf(unread) else {
+                if unread.len() > 128 {
+                    return Err("malformed chunk header exceeded 128 bytes".to_string());
+                }
+                return Ok(());
             };
-            let size_line = std::str::from_utf8(&self.raw[..pos]).unwrap_or("").trim();
+            let size_line = std::str::from_utf8(&unread[..pos]).unwrap_or("").trim();
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
-            self.raw.drain(..pos + 2);
+            let size = usize::from_str_radix(size_hex, 16)
+                .map_err(|_| "malformed HTTP chunk size".to_string())?;
+            self.raw_pos += pos + 2;
             if size == 0 {
                 self.eof = true;
-                return;
+                return Ok(());
             }
             self.chunk_remaining = size;
         }
     }
 
     fn next_line(&mut self) -> Option<String> {
-        let pos = self.line_buf.iter().position(|&b| b == b'\n')?;
-        let line: Vec<u8> = self.line_buf.drain(..=pos).collect();
-        Some(String::from_utf8_lossy(&line).trim().to_string())
+        let unread = &self.line_buf[self.line_pos..];
+        let rel = unread.iter().position(|&b| b == b'\n')?;
+        let line = String::from_utf8_lossy(&unread[..rel]).trim().to_string();
+        self.line_pos += rel + 1;
+        if self.line_pos >= self.line_buf.len() {
+            self.line_buf.clear();
+            self.line_pos = 0;
+        }
+        Some(line)
+    }
+
+    fn compact_raw(&mut self) {
+        if self.raw_pos == 0 {
+            return;
+        }
+        if self.raw_pos >= self.raw.len() {
+            self.raw.clear();
+            self.raw_pos = 0;
+        } else if self.raw_pos >= 1024 {
+            self.raw.drain(..self.raw_pos);
+            self.raw_pos = 0;
+        }
+    }
+
+    fn compact_lines(&mut self) {
+        if self.line_pos == 0 {
+            return;
+        }
+        if self.line_pos >= self.line_buf.len() {
+            self.line_buf.clear();
+            self.line_pos = 0;
+        } else if self.line_pos >= 1024 {
+            self.line_buf.drain(..self.line_pos);
+            self.line_pos = 0;
+        }
     }
 }
 
@@ -365,6 +480,7 @@ pub fn run_session(
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    configure_tcp_keepalive(&tcp);
 
     let mut transport = if is_https {
         let tls_cfg = state
@@ -381,10 +497,15 @@ pub fn run_session(
             conn.complete_io(&mut sock)
                 .map_err(|e| format!("TLS/mTLS handshake failed: {e}"))?;
         }
-        Transport::Tls { sock, conn }
+        Transport::Tls {
+            sock,
+            conn: Box::new(conn),
+        }
     } else {
         Transport::Plain(tcp)
     };
+
+    let mut tx = TxScratch::new();
 
     // Send HTTP/1.1 streaming request headers + initial Hello chunk immediately
     let req_headers = format!(
@@ -405,9 +526,9 @@ pub fn run_session(
         .map_err(|e| format!("send headers: {e}"))?;
 
     let initial_payload = state.collect_telemetry(cfg, false);
-    let mut last_sent_sig = snapshot_key(&initial_payload);
-    let hello_json = encode_telemetry_frame("hello", &initial_payload);
-    write_http_chunk(&mut transport, &hello_json)?;
+    let mut last_sent_sig = snapshot_hash(&initial_payload);
+    encode_telemetry_frame_into(&mut tx.frame_buf, "hello", &initial_payload);
+    tx.send_frame(&mut transport)?;
 
     // Read HTTP response headers (blocking with 15s timeout set on socket)
     let mut header_buf = Vec::with_capacity(512);
@@ -423,12 +544,12 @@ pub fn run_session(
             }
             Err(e) => return Err(format!("read response headers: {e}")),
         };
+        if header_buf.len() + n > MAX_RESPONSE_HEADER_BYTES {
+            return Err("HTTP response headers exceeded 16 KiB".to_string());
+        }
         header_buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = find_header_end(&header_buf) {
             break pos;
-        }
-        if header_buf.len() > 16 * 1024 {
-            return Err("HTTP response headers exceeded 16 KiB".to_string());
         }
     };
 
@@ -441,7 +562,7 @@ pub fn run_session(
     let is_chunked = head_str
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
-    let mut reader = ChunkLineReader::new(is_chunked, &header_buf[header_end + 4..]);
+    let mut reader = ChunkLineReader::new(is_chunked, &header_buf[header_end + 4..])?;
 
     // Switch socket to non-blocking for zero-CPU poll() event loop
     transport
@@ -465,37 +586,44 @@ pub fn run_session(
             return Ok(());
         }
 
-        // Drain any complete NDJSON lines already buffered
         while let Some(line) = reader.next_line() {
             if line.is_empty() {
                 continue;
             }
             if let Some(frame) = parse_server_frame(&line) {
-                handle_server_frame(frame, cfg, state, &mut transport, &mut last_sent_sig, shutdown)?;
+                handle_server_frame(
+                    frame,
+                    cfg,
+                    state,
+                    &mut transport,
+                    &mut tx,
+                    &mut last_sent_sig,
+                    shutdown,
+                )?;
                 last_tx_at = Instant::now();
             }
         }
         if reader.eof {
             return Err("server ended stream cleanly".to_string());
         }
-        if reader.line_buf.len() > 64 * 1024 {
-            return Err("server frame exceeded 64 KiB".to_string());
-        }
 
-        // Compute exact sleep timeout until next sensor check (max 1s so SIGTERM wakes quickly)
         let now = Instant::now();
         if now >= next_sensor_at {
             next_sensor_at = now + interval;
             let payload = state.collect_telemetry(cfg, false);
-            let sig = snapshot_key(&payload);
+            let sig = snapshot_hash(&payload);
             if sig != last_sent_sig {
                 last_sent_sig = sig;
-                let frame = encode_telemetry_frame("telemetry", &payload);
-                write_http_chunk(&mut transport, &frame)?;
+                encode_telemetry_frame_into(&mut tx.frame_buf, "telemetry", &payload);
+                tx.send_frame(&mut transport)?;
                 last_tx_at = Instant::now();
             } else if last_tx_at.elapsed() >= heartbeat {
-                let hb = encode_heartbeat(platform::now_unix_secs(), payload.footprint.rss_kib);
-                write_http_chunk(&mut transport, &hb)?;
+                encode_heartbeat_into(
+                    &mut tx.frame_buf,
+                    platform::now_unix_secs(),
+                    payload.footprint.rss_kib,
+                );
+                tx.send_frame(&mut transport)?;
                 last_tx_at = Instant::now();
             }
             continue;
@@ -509,18 +637,17 @@ pub fn run_session(
 
         if !transport.has_buffered_plaintext() {
             match poll_fd(transport.raw_fd(), libc::POLLIN, wait_ms) {
-                Ok(0) => continue, // timeout — check shutdown / sensor timer
+                Ok(0) => continue,
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(format!("poll error: {e}")),
             }
         }
 
-        // Read all ready bytes without blocking
         loop {
             match transport.read_available(&mut tmp) {
                 Ok(0) => return Err("server closed stream".to_string()),
-                Ok(n) => reader.push_raw(&tmp[..n]),
+                Ok(n) => reader.push_raw(&tmp[..n])?,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(format!("stream read error: {e}")),
@@ -534,26 +661,27 @@ fn handle_server_frame(
     cfg: &Config,
     state: &mut AgentState,
     transport: &mut Transport,
-    last_sent_sig: &mut String,
+    tx: &mut TxScratch,
+    last_sent_sig: &mut u64,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
     match frame {
         ServerFrame::Ack => {}
         ServerFrame::Ping => {
             let fp = platform::collect_footprint();
-            let hb = encode_heartbeat(platform::now_unix_secs(), fp.rss_kib);
-            write_http_chunk(transport, &hb)?;
+            encode_heartbeat_into(&mut tx.frame_buf, platform::now_unix_secs(), fp.rss_kib);
+            tx.send_frame(transport)?;
         }
         ServerFrame::RefreshNow {
             command_id,
             include_location,
         } => {
             let payload = state.collect_telemetry(cfg, include_location);
-            *last_sent_sig = snapshot_key(&payload);
-            let tel = encode_telemetry_frame("telemetry", &payload);
-            write_http_chunk(transport, &tel)?;
-            let res = encode_command_result(&command_id, true, "refreshed telemetry");
-            write_http_chunk(transport, &res)?;
+            *last_sent_sig = snapshot_hash(&payload);
+            encode_telemetry_frame_into(&mut tx.frame_buf, "telemetry", &payload);
+            tx.send_frame(transport)?;
+            encode_command_result_into(&mut tx.frame_buf, &command_id, true, "refreshed telemetry");
+            tx.send_frame(transport)?;
         }
         ServerFrame::PowerCommand { command_id, action } => {
             eprintln!("[control-agent] received power command: {action:?} (id={command_id})");
@@ -561,8 +689,8 @@ fn handle_server_frame(
                 Ok(m) => (true, m),
                 Err(e) => (false, e),
             };
-            let res = encode_command_result(&command_id, ok, &msg);
-            write_http_chunk(transport, &res)?;
+            encode_command_result_into(&mut tx.frame_buf, &command_id, ok, &msg);
+            tx.send_frame(transport)?;
         }
         ServerFrame::WakeOnLan {
             command_id,
@@ -574,8 +702,8 @@ fn handle_server_frame(
                 Ok(m) => (true, m),
                 Err(e) => (false, e),
             };
-            let res = encode_command_result(&command_id, ok, &msg);
-            write_http_chunk(transport, &res)?;
+            encode_command_result_into(&mut tx.frame_buf, &command_id, ok, &msg);
+            tx.send_frame(transport)?;
         }
         ServerFrame::SelfUpdate {
             command_id,
@@ -583,28 +711,46 @@ fn handle_server_frame(
             sha256,
         } => {
             if cfg.disable_auto_update {
-                let res = encode_command_result(&command_id, false, "auto-update disabled by flag");
-                write_http_chunk(transport, &res)?;
+                encode_command_result_into(
+                    &mut tx.frame_buf,
+                    &command_id,
+                    false,
+                    "auto-update disabled by flag",
+                );
+                tx.send_frame(transport)?;
                 return Ok(());
             }
             if state.binary_sha256.as_deref() == Some(sha256.as_str()) {
-                let res = encode_command_result(&command_id, true, "already up to date");
-                write_http_chunk(transport, &res)?;
+                encode_command_result_into(
+                    &mut tx.frame_buf,
+                    &command_id,
+                    true,
+                    "already up to date",
+                );
+                tx.send_frame(transport)?;
                 return Ok(());
             }
-            eprintln!("[control-agent] starting mTLS self-update from {path} (sha256={}..)", &sha256[..sha256.len().min(8)]);
-            match updater::perform_self_update(&cfg.server_url, &path, &sha256, state.tls_config.clone()) {
+            eprintln!(
+                "[control-agent] starting mTLS self-update from {path} (sha256={}..)",
+                &sha256[..sha256.len().min(8)]
+            );
+            match updater::perform_self_update(
+                &cfg.server_url,
+                &path,
+                &sha256,
+                state.tls_config.clone(),
+            ) {
                 Ok(msg) => {
                     eprintln!("[control-agent] self-update succeeded: {msg}");
-                    let res = encode_command_result(&command_id, true, &msg);
-                    write_http_chunk(transport, &res)?;
+                    encode_command_result_into(&mut tx.frame_buf, &command_id, true, &msg);
+                    tx.send_frame(transport)?;
                     // Exit cleanly so systemd (Restart=always, RestartSec=2) launches the new binary!
                     shutdown.store(true, Ordering::Relaxed);
                 }
                 Err(err) => {
                     eprintln!("[control-agent] self-update failed: {err}");
-                    let res = encode_command_result(&command_id, false, &err);
-                    write_http_chunk(transport, &res)?;
+                    encode_command_result_into(&mut tx.frame_buf, &command_id, false, &err);
+                    tx.send_frame(transport)?;
                 }
             }
         }
@@ -626,37 +772,112 @@ fn poll_fd(fd: i32, events: i16, timeout_ms: i32) -> io::Result<i32> {
     }
 }
 
-fn snapshot_key(p: &TelemetryPayload) -> String {
-    let net = p
-        .network
-        .as_ref()
-        .map(|n| {
-            format!(
-                "{}|{}|{}|{}|{}",
-                n.local_ip,
-                n.interface,
-                n.connection_kind.as_str(),
-                n.ssid.as_deref().unwrap_or(""),
-                n.mac_address.as_deref().unwrap_or("")
-            )
-        })
-        .unwrap_or_default();
-    let bat = p
-        .battery
-        .as_ref()
-        .map(|b| format!("{}|{}", b.percent, b.status.as_str()))
-        .unwrap_or_default();
-    let loc = p
-        .location
-        .as_ref()
-        .map(|l| format!("{:.4},{:.4},{}", l.lat, l.lng, l.source.as_str()))
-        .unwrap_or_default();
-    let res = format!(
-        "{}|{}|{}|{}",
-        p.footprint.cpu_percent.map(|c| (c / 5.0).round() as i32).unwrap_or(-1),
-        p.footprint.temp_celsius.map(|t| (t / 2.0).round() as i32).unwrap_or(-1),
-        p.footprint.mem_used_mib.map(|m| m / 128).unwrap_or(0),
-        p.footprint.disk_used_gib.map(|d| d.round() as i32).unwrap_or(-1),
+/// Zero-allocation streaming FNV-1a 64-bit hash used to suppress duplicate telemetry sends.
+struct Fnv1a(u64);
+
+impl Fnv1a {
+    const fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+        self.0 ^= 0xff;
+        self.0 = self.0.wrapping_mul(0x100000001b3);
+    }
+
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+
+    fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.bytes(&[1]);
+                self.str(v);
+            }
+            None => self.bytes(&[0]),
+        }
+    }
+
+    fn i64(&mut self, v: i64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+/// Zero-allocation quantized snapshot fingerprint (avoids sending full frames on tiny jitter).
+fn snapshot_hash(p: &TelemetryPayload) -> u64 {
+    let mut h = Fnv1a::new();
+    if let Some(ref n) = p.network {
+        h.str(&n.local_ip);
+        h.str(&n.interface);
+        h.str(n.connection_kind.as_str());
+        h.opt_str(n.ssid.as_deref());
+        h.opt_str(n.mac_address.as_deref());
+        h.opt_str(n.vpn_ip.as_deref());
+    }
+    if let Some(ref b) = p.battery {
+        h.i64(b.percent as i64);
+        h.str(b.status.as_str());
+    }
+    if let Some(ref l) = p.location {
+        h.i64((l.lat * 10_000.0).round() as i64);
+        h.i64((l.lng * 10_000.0).round() as i64);
+        h.str(l.source.as_str());
+    }
+    h.i64(
+        p.footprint
+            .cpu_percent
+            .map(|c| (c / 5.0).round() as i64)
+            .unwrap_or(-1),
     );
-    format!("{net}#{bat}#{loc}#{res}")
+    h.i64(
+        p.footprint
+            .temp_celsius
+            .map(|t| (t / 2.0).round() as i64)
+            .unwrap_or(-1),
+    );
+    h.i64(
+        p.footprint
+            .mem_used_mib
+            .map(|m| (m / 128) as i64)
+            .unwrap_or(-1),
+    );
+    h.i64(
+        p.footprint
+            .disk_used_gib
+            .map(|d| d.round() as i64)
+            .unwrap_or(-1),
+    );
+    h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_line_reader_handles_split_chunks_and_eof() {
+        // "{\"type\":\"ack\"}\n" = 15 bytes (0xf); "{\"type\":\"ping\"}\n" = 16 bytes (0x10)
+        let mut r = ChunkLineReader::new(true, b"f\r\n{\"type\":\"ack\"}\n").unwrap();
+        assert_eq!(r.next_line().as_deref(), Some("{\"type\":\"ack\"}"));
+        r.push_raw(b"\r\n10\r\n{\"type\":\"ping\"}\n\r\n0\r\n\r\n")
+            .unwrap();
+        assert_eq!(r.next_line().as_deref(), Some("{\"type\":\"ping\"}"));
+        assert!(r.eof);
+    }
+
+    #[test]
+    fn chunk_line_reader_rejects_oversized_frame() {
+        let mut r = ChunkLineReader::new(false, b"").unwrap();
+        let huge = vec![b'a'; MAX_SERVER_FRAME_BYTES + 1];
+        assert!(r.push_raw(&huge).is_err());
+    }
 }

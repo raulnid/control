@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Pin, X } from "lucide-react";
 import {
@@ -48,11 +48,15 @@ export function App() {
     localStorage.setItem("control-theme", dark ? "dark" : "light");
   }, [dark]);
 
-  // Tick relative timestamps every 10s
+  const hasOffline = useMemo(() => devices.some((d) => !d.online), [devices]);
+
+  // Tick relative timestamps only when at least one device is offline
   useEffect(() => {
+    if (!hasOffline) return;
+    setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 10_000);
     return () => clearInterval(id);
-  }, []);
+  }, [hasOffline]);
 
   const pushToast = useCallback(
     (text: string, tone: ToastItem["tone"] = "neutral") => {
@@ -258,6 +262,17 @@ export function App() {
     [pushToast]
   );
 
+  const handleToggleTheme = useCallback(() => setDark((d) => !d), []);
+  const handleOpenAdd = useCallback(() => setAddModalOpen(true), []);
+  const handleCloseInspector = useCallback(() => {
+    setSelectedId(null);
+    setPinningDevice(null);
+  }, []);
+  const handleStartPin = useCallback((dev: DeviceRecord) => {
+    setPinningDevice((cur) => (cur?.id === dev.id ? null : dev));
+  }, []);
+  const handleFocusMap = useCallback(() => setFocusTrigger((n) => n + 1), []);
+
   return (
     <div className="relative w-full h-full overflow-hidden">
       {/* Full-viewport interactive Map */}
@@ -305,8 +320,8 @@ export function App() {
         nowMs={nowMs}
         onSelect={handleSelectDevice}
         onToggleCollapse={setSidebarCollapsed}
-        onToggleTheme={() => setDark((d) => !d)}
-        onOpenAdd={() => setAddModalOpen(true)}
+        onToggleTheme={handleToggleTheme}
+        onOpenAdd={handleOpenAdd}
       />
 
       {/* Right Floating Device Inspector */}
@@ -317,21 +332,16 @@ export function App() {
             allDevices={devices}
             nowMs={nowMs}
             pinning={pinningDevice?.id === selectedDevice.id}
-            onClose={() => {
-              setSelectedId(null);
-              setPinningDevice(null);
-            }}
+            onClose={handleCloseInspector}
             onRename={handleRename}
             onChangeKind={handleChangeKind}
             onPower={handlePower}
             onLocate={handleLocate}
             onUpdateAgent={handleUpdateAgent}
-            onStartPin={(dev) =>
-              setPinningDevice((cur) => (cur?.id === dev.id ? null : dev))
-            }
+            onStartPin={handleStartPin}
             onClearPin={handleClearPin}
             onDelete={handleDelete}
-            onFocusMap={() => setFocusTrigger((n) => n + 1)}
+            onFocusMap={handleFocusMap}
             onCopy={handleCopy}
           />
         )}
@@ -340,7 +350,10 @@ export function App() {
       {/* Add Device Guide Modal */}
       <AnimatePresence>
         {addModalOpen && (
-          <AddDeviceModal onClose={() => setAddModalOpen(false)} />
+          <AddDeviceModal
+            health={health}
+            onClose={() => setAddModalOpen(false)}
+          />
         )}
       </AnimatePresence>
 

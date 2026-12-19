@@ -11,7 +11,7 @@ Restart=always
 RestartSec=2
 
 # Crash-resilient priority & OOM immunity:
-# Stays locked in physical RAM (~3-4 MB via mlockall), immune to OOM killer,
+# Stays locked in physical RAM (~1.8 MiB via mlockall), immune to OOM killer,
 # and scheduled ahead of runaway CPU/IO loads so Force Reboot works even when wedged.
 MemoryMax=24M
 TasksMax=16
@@ -22,10 +22,16 @@ CPUWeight=10000
 IOSchedulingClass=realtime
 IOSchedulingPriority=0
 
-# Keeps systemctl + SysRq + reboot(2) working while isolating temp & home
+# Sandbox hardening while preserving systemctl, SysRq, reboot(2), and atomic self-update
 NoNewPrivileges=no
 PrivateTmp=true
 ProtectHome=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

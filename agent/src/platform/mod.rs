@@ -5,15 +5,15 @@ use crate::json::{
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
-mod linux;
 #[cfg(not(target_os = "linux"))]
 mod fallback;
-
 #[cfg(target_os = "linux")]
-use linux as imp;
+mod linux;
+
 #[cfg(not(target_os = "linux"))]
 use fallback as imp;
+#[cfg(target_os = "linux")]
+use linux as imp;
 
 #[derive(Debug, Clone)]
 pub struct WifiAccessPoint {
@@ -84,6 +84,11 @@ pub fn trigger_power_action(action: PowerAction, dry_run: bool) -> Result<String
     imp::trigger_power_action(action)
 }
 
+/// Only allow LAN-scoped IPv4 broadcast targets (reject loopback, unspecified, multicast, public unicast).
+fn is_safe_wol_target(ip: Ipv4Addr) -> bool {
+    ip == Ipv4Addr::BROADCAST || ip.is_private() || ip.is_link_local()
+}
+
 pub fn send_wol(mac_str: &str, broadcast_ip: Option<&str>) -> Result<String, String> {
     let mac = parse_mac(mac_str).map_err(|e| e.to_string())?;
     let packet = build_wol_packet(mac);
@@ -93,10 +98,11 @@ pub fn send_wol(mac_str: &str, broadcast_ip: Option<&str>) -> Result<String, Str
         .map_err(|e| format!("SO_BROADCAST failed: {e}"))?;
 
     let mut targets = Vec::with_capacity(2);
-    if let Some(bcast) = broadcast_ip {
-        if let Ok(ip) = bcast.parse::<Ipv4Addr>() {
-            targets.push(ip);
-        }
+    if let Some(bcast) = broadcast_ip
+        && let Ok(ip) = bcast.parse::<Ipv4Addr>()
+        && is_safe_wol_target(ip)
+    {
+        targets.push(ip);
     }
     if !targets.contains(&Ipv4Addr::BROADCAST) {
         targets.push(Ipv4Addr::BROADCAST);

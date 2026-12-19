@@ -3,14 +3,48 @@ use crate::json::{
     LocationSource, NetworkInfo, PowerAction, json_f64,
 };
 use std::ffi::CStr;
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{WifiAccessPoint, now_unix_secs};
+
+static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+static THERMAL_ZONE_TEMP_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static BATTERY_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+static WIFI_SSID_TOOL: OnceLock<Option<WifiSsidTool>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum WifiSsidTool {
+    Iw,
+    Iwgetid,
+    Nmcli,
+}
+
+/// Read a small `/proc` or `/sys` file into a stack buffer with zero heap allocations.
+fn read_small_file<const N: usize>(path: &Path, buf: &mut [u8; N]) -> Option<usize> {
+    let mut f = File::open(path).ok()?;
+    let mut total = 0usize;
+    while total < N {
+        match f.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
+fn read_small_str<'a, const N: usize>(path: &Path, buf: &'a mut [u8; N]) -> Option<&'a str> {
+    let n = read_small_file(path, buf)?;
+    std::str::from_utf8(&buf[..n]).ok()
+}
 
 pub fn device_id() -> String {
     let raw = fs::read_to_string("/etc/machine-id")
@@ -29,10 +63,11 @@ pub fn device_id() -> String {
 }
 
 pub fn hostname() -> String {
-    fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
+    let mut buf = [0u8; 256];
+    read_small_str(Path::new("/proc/sys/kernel/hostname"), &mut buf)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
         .unwrap_or_else(|| "linux-host".to_string())
 }
 
@@ -48,10 +83,11 @@ pub fn os_name() -> String {
 }
 
 pub fn kernel_release() -> Option<String> {
-    fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()
-        .map(|s| s.trim().to_string())
+    let mut buf = [0u8; 128];
+    read_small_str(Path::new("/proc/sys/kernel/osrelease"), &mut buf)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 pub fn hardware_model() -> Option<String> {
@@ -92,22 +128,23 @@ pub fn detect_device_kind(has_battery: bool) -> DeviceKind {
         }
     }
 
-    if let Ok(chassis) = fs::read_to_string("/sys/class/dmi/id/chassis_type") {
-        if let Ok(code) = chassis.trim().parse::<u16>() {
-            return match code {
-                8 | 9 | 10 | 11 | 14 | 31 | 32 => DeviceKind::Laptop,
-                17 | 23 | 25 | 28 | 29 => DeviceKind::Server,
-                30 => DeviceKind::Tablet,
-                3 | 4 | 5 | 6 | 7 | 13 | 15 | 16 | 35 => DeviceKind::Desktop,
-                _ => {
-                    if has_battery {
-                        DeviceKind::Laptop
-                    } else {
-                        DeviceKind::Desktop
-                    }
+    let mut buf = [0u8; 32];
+    if let Some(chassis) = read_small_str(Path::new("/sys/class/dmi/id/chassis_type"), &mut buf)
+        && let Ok(code) = chassis.trim().parse::<u16>()
+    {
+        return match code {
+            8 | 9 | 10 | 11 | 14 | 31 | 32 => DeviceKind::Laptop,
+            17 | 23 | 25 | 28 | 29 => DeviceKind::Server,
+            30 => DeviceKind::Tablet,
+            3 | 4 | 5 | 6 | 7 | 13 | 15 | 16 | 35 => DeviceKind::Desktop,
+            _ => {
+                if has_battery {
+                    DeviceKind::Laptop
+                } else {
+                    DeviceKind::Desktop
                 }
-            };
-        }
+            }
+        };
     }
 
     if has_battery {
@@ -117,22 +154,36 @@ pub fn detect_device_kind(has_battery: bool) -> DeviceKind {
     }
 }
 
+fn is_safe_iface_name(iface: &str) -> bool {
+    !iface.is_empty()
+        && iface.len() <= 32
+        && !iface.contains('/')
+        && !iface.contains("..")
+        && !iface.bytes().any(|b| b == 0)
+}
+
 pub fn collect_network() -> Option<NetworkInfo> {
     let iface = default_route_interface()?;
-    let (local_ip, broadcast_ip, subnet_prefix) = interface_ipv4_details(&iface)
-        .or_else(|| {
-            udp_local_ip().map(|ip| {
-                let octets = ip.octets();
-                (
-                    ip.to_string(),
-                    Some(format!("{}.{}.{}.255", octets[0], octets[1], octets[2])),
-                    Some(format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2])),
-                )
-            })
-        })?;
+    if !is_safe_iface_name(&iface) {
+        return None;
+    }
 
-    let mac_address = fs::read_to_string(format!("/sys/class/net/{iface}/address"))
-        .ok()
+    // Single getifaddrs() pass gathers both primary IPv4 details and any VPN IPv4 address.
+    let (primary, vpn_ip) = inspect_ipv4_interfaces(&iface);
+    let (local_ip, broadcast_ip, subnet_prefix) = primary.or_else(|| {
+        udp_local_ip().map(|ip| {
+            let octets = ip.octets();
+            (
+                ip.to_string(),
+                Some(format!("{}.{}.{}.255", octets[0], octets[1], octets[2])),
+                Some(format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2])),
+            )
+        })
+    })?;
+
+    let mut mac_buf = [0u8; 64];
+    let mac_path = PathBuf::from(format!("/sys/class/net/{iface}/address"));
+    let mac_address = read_small_str(&mac_path, &mut mac_buf)
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| s != "00:00:00:00:00:00" && !s.is_empty());
 
@@ -147,8 +198,6 @@ pub fn collect_network() -> Option<NetworkInfo> {
         (ConnectionKind::Ethernet, None)
     };
 
-    let vpn_ip = find_vpn_ipv4(&iface);
-
     Some(NetworkInfo {
         local_ip,
         interface: iface,
@@ -161,42 +210,10 @@ pub fn collect_network() -> Option<NetworkInfo> {
     })
 }
 
-fn find_vpn_ipv4(primary_iface: &str) -> Option<String> {
-    unsafe {
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
-            return None;
-        }
-        let mut cur = ifap;
-        let mut found = None;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
-                if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
-                    let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
-                    if name != primary_iface
-                        && (name.starts_with("wg")
-                            || name.starts_with("tailscale")
-                            || name.starts_with("tun")
-                            || name.starts_with("zt"))
-                    {
-                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                        found = Some(format!("{ip} ({name})"));
-                        break;
-                    }
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(ifap);
-        found
-    }
-}
-
 fn default_route_interface() -> Option<String> {
-    let content = fs::read_to_string("/proc/net/route").ok()?;
-    let mut best: Option<(u32, String)> = None;
+    let mut buf = [0u8; 4096];
+    let content = read_small_str(Path::new("/proc/net/route"), &mut buf)?;
+    let mut best: Option<(u32, &str)> = None;
 
     for line in content.lines().skip(1) {
         let mut cols = line.split_whitespace();
@@ -211,63 +228,77 @@ fn default_route_interface() -> Option<String> {
         let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
         let metric = metric_str.parse::<u32>().unwrap_or(u32::MAX);
 
-        if dest == "00000000" && (flags & 0x1) != 0 {
-            if best.as_ref().is_none_or(|(m, _)| metric < *m) {
-                best = Some((metric, iface.to_string()));
-            }
+        if dest == "00000000" && (flags & 0x1) != 0 && best.is_none_or(|(m, _)| metric < m) {
+            best = Some((metric, iface));
         }
     }
 
-    best.map(|(_, iface)| iface)
+    best.map(|(_, iface)| iface.to_string())
 }
 
-fn interface_ipv4_details(target_iface: &str) -> Option<(String, Option<String>, Option<String>)> {
+type PrimaryNetDetails = (String, Option<String>, Option<String>);
+
+/// Single-pass `getifaddrs()` reading primary interface IPv4/mask/broadcast + active VPN IPv4.
+fn inspect_ipv4_interfaces(target_iface: &str) -> (Option<PrimaryNetDetails>, Option<String>) {
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
-            return None;
+            return (None, None);
         }
 
         let mut cur = ifap;
-        let mut result = None;
+        let mut primary: Option<PrimaryNetDetails> = None;
+        let mut vpn: Option<String> = None;
 
         while !cur.is_null() {
             let ifa = &*cur;
-            if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
-                if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
-                    let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
-                    if name == target_iface {
-                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            if !ifa.ifa_name.is_null()
+                && !ifa.ifa_addr.is_null()
+                && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+            {
+                let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
 
-                        let mask = if !ifa.ifa_netmask.is_null() {
-                            let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                            Some(Ipv4Addr::from(u32::from_be(msin.sin_addr.s_addr)))
-                        } else {
-                            None
-                        };
+                if primary.is_none() && name == target_iface {
+                    let mask = if !ifa.ifa_netmask.is_null() {
+                        let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                        Some(Ipv4Addr::from(u32::from_be(msin.sin_addr.s_addr)))
+                    } else {
+                        None
+                    };
 
-                        let (bcast, prefix) = if let Some(m) = mask {
-                            let ip_u32 = u32::from(ip);
-                            let mask_u32 = u32::from(m);
-                            let net = Ipv4Addr::from(ip_u32 & mask_u32);
-                            let bcast_ip = Ipv4Addr::from(ip_u32 | !mask_u32);
-                            let cidr = mask_u32.count_ones();
-                            (Some(bcast_ip.to_string()), Some(format!("{net}/{cidr}")))
-                        } else {
-                            (None, None)
-                        };
+                    let (bcast, prefix) = if let Some(m) = mask {
+                        let ip_u32 = u32::from(ip);
+                        let mask_u32 = u32::from(m);
+                        let net = Ipv4Addr::from(ip_u32 & mask_u32);
+                        let bcast_ip = Ipv4Addr::from(ip_u32 | !mask_u32);
+                        let cidr = mask_u32.count_ones();
+                        (Some(bcast_ip.to_string()), Some(format!("{net}/{cidr}")))
+                    } else {
+                        (None, None)
+                    };
 
-                        result = Some((ip.to_string(), bcast, prefix));
-                        break;
-                    }
+                    primary = Some((ip.to_string(), bcast, prefix));
+                } else if vpn.is_none()
+                    && name != target_iface
+                    && (name.starts_with("wg")
+                        || name.starts_with("tailscale")
+                        || name.starts_with("tun")
+                        || name.starts_with("zt"))
+                {
+                    vpn = Some(format!("{ip} ({name})"));
+                }
+
+                if primary.is_some() && vpn.is_some() {
+                    break;
                 }
             }
             cur = ifa.ifa_next;
         }
 
         libc::freeifaddrs(ifap);
-        result
+        (primary, vpn)
     }
 }
 
@@ -280,9 +311,41 @@ fn udp_local_ip() -> Option<Ipv4Addr> {
     }
 }
 
+fn detect_wifi_ssid_tool() -> Option<WifiSsidTool> {
+    *WIFI_SSID_TOOL.get_or_init(|| {
+        for (bin, tool) in [
+            ("iw", WifiSsidTool::Iw),
+            ("iwgetid", WifiSsidTool::Iwgetid),
+            ("nmcli", WifiSsidTool::Nmcli),
+        ] {
+            if find_in_path(bin) {
+                return Some(tool);
+            }
+        }
+        None
+    })
+}
+
+fn find_in_path(bin: &str) -> bool {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 fn read_wifi_ssid(iface: &str) -> Option<String> {
-    if let Ok(out) = Command::new("iw").args(["dev", iface, "link"]).output() {
-        if out.status.success() {
+    match detect_wifi_ssid_tool()? {
+        WifiSsidTool::Iw => {
+            let out = Command::new("iw")
+                .args(["dev", iface, "link"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 if let Some(ssid) = line.trim().strip_prefix("SSID:") {
@@ -292,23 +355,24 @@ fn read_wifi_ssid(iface: &str) -> Option<String> {
                     }
                 }
             }
+            None
         }
-    }
-
-    if let Ok(out) = Command::new("iwgetid").args(["-r", iface]).output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
+        WifiSsidTool::Iwgetid => {
+            let out = Command::new("iwgetid").args(["-r", iface]).output().ok()?;
+            if !out.status.success() {
+                return None;
             }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
         }
-    }
-
-    if let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
-        .output()
-    {
-        if out.status.success() {
+        WifiSsidTool::Nmcli => {
+            let out = Command::new("nmcli")
+                .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 if let Some(ssid) = line.strip_prefix("yes:") {
@@ -318,86 +382,94 @@ fn read_wifi_ssid(iface: &str) -> Option<String> {
                     }
                 }
             }
+            None
         }
     }
+}
 
-    None
+fn find_battery_dir() -> Option<&'static Path> {
+    BATTERY_DIR
+        .get_or_init(|| {
+            let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+            let mut buf = [0u8; 32];
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(kind) = read_small_str(&path.join("type"), &mut buf) else {
+                    continue;
+                };
+                if kind.trim() != "Battery" {
+                    continue;
+                }
+                if let Some(scope) = read_small_str(&path.join("scope"), &mut buf)
+                    && scope.trim().eq_ignore_ascii_case("Device")
+                {
+                    continue;
+                }
+                if path.join("capacity").is_file() {
+                    return Some(path);
+                }
+            }
+            None
+        })
+        .as_deref()
 }
 
 pub fn collect_battery() -> Option<BatteryInfo> {
-    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let kind = fs::read_to_string(path.join("type")).ok()?;
-        if kind.trim() != "Battery" {
-            continue;
-        }
-        if let Ok(scope) = fs::read_to_string(path.join("scope")) {
-            if scope.trim().eq_ignore_ascii_case("Device") {
-                continue;
-            }
-        }
+    let path = find_battery_dir()?;
+    let mut buf = [0u8; 64];
 
-        let capacity: u8 = fs::read_to_string(path.join("capacity"))
-            .ok()
-            .and_then(|s| s.trim().parse().ok())?;
+    let capacity: u8 = read_small_str(&path.join("capacity"), &mut buf)?
+        .trim()
+        .parse()
+        .ok()?;
 
-        let status = match fs::read_to_string(path.join("status"))
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("Charging") => BatteryStatus::Charging,
-            Some("Discharging") => BatteryStatus::Discharging,
-            Some("Full") => BatteryStatus::Full,
-            Some("Not charging") => BatteryStatus::NotCharging,
-            _ => BatteryStatus::Unknown,
-        };
+    let status = match read_small_str(&path.join("status"), &mut buf).map(str::trim) {
+        Some("Charging") => BatteryStatus::Charging,
+        Some("Discharging") => BatteryStatus::Discharging,
+        Some("Full") => BatteryStatus::Full,
+        Some("Not charging") => BatteryStatus::NotCharging,
+        _ => BatteryStatus::Unknown,
+    };
 
-        let power_watts = fs::read_to_string(path.join("power_now"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .map(|uw| ((uw / 1_000_000.0) * 10.0).round() as f32 / 10.0)
-            .or_else(|| {
-                let current_ua: f64 = fs::read_to_string(path.join("current_now"))
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok()?;
-                let voltage_uv: f64 = fs::read_to_string(path.join("voltage_now"))
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok()?;
-                let watts = (current_ua * voltage_uv) / 1e12;
-                Some((watts * 10.0).round() as f32 / 10.0)
-            });
-
-        return Some(BatteryInfo {
-            percent: capacity.min(100),
-            status,
-            power_watts,
+    let power_watts = read_small_str(&path.join("power_now"), &mut buf)
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|uw| ((uw / 1_000_000.0) * 10.0).round() as f32 / 10.0)
+        .or_else(|| {
+            let current_ua: f64 = read_small_str(&path.join("current_now"), &mut buf)?
+                .trim()
+                .parse()
+                .ok()?;
+            let voltage_uv: f64 = read_small_str(&path.join("voltage_now"), &mut buf)?
+                .trim()
+                .parse()
+                .ok()?;
+            let watts = (current_ua * voltage_uv) / 1e12;
+            Some((watts * 10.0).round() as f32 / 10.0)
         });
-    }
-    None
+
+    Some(BatteryInfo {
+        percent: capacity.min(100),
+        status,
+        power_watts,
+    })
 }
 
 pub fn collect_footprint() -> AgentFootprint {
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-    let rss_kib = fs::read_to_string("/proc/self/statm")
-        .ok()
+    let page_size =
+        *PAGE_SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64);
+
+    let mut small = [0u8; 128];
+    let rss_kib = read_small_str(Path::new("/proc/self/statm"), &mut small)
         .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
         .map(|pages| (pages * page_size) / 1024)
         .unwrap_or(0);
 
-    let uptime_secs = fs::read_to_string("/proc/uptime")
-        .ok()
+    let uptime_secs = read_small_str(Path::new("/proc/uptime"), &mut small)
         .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
         .map(|v| v as u64)
         .unwrap_or(0);
 
-    let load_avg_1m = fs::read_to_string("/proc/loadavg")
-        .ok()
+    let load_avg_1m = read_small_str(Path::new("/proc/loadavg"), &mut small)
         .and_then(|s| s.split_whitespace().next()?.parse::<f32>().ok());
 
     let cpu_percent = read_cpu_percent();
@@ -419,13 +491,16 @@ pub fn collect_footprint() -> AgentFootprint {
 }
 
 fn read_cpu_percent() -> Option<f32> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static PREV_IDLE: AtomicU64 = AtomicU64::new(0);
     static PREV_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let mut buf = [0u8; 256];
+    let stat = read_small_str(Path::new("/proc/stat"), &mut buf)?;
     let line = stat.lines().next()?;
-    let mut vals = line.split_whitespace().skip(1).filter_map(|s| s.parse::<u64>().ok());
+    let mut vals = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok());
     let user = vals.next()?;
     let nice = vals.next()?;
     let system = vals.next()?;
@@ -450,51 +525,86 @@ fn read_cpu_percent() -> Option<f32> {
     Some((pct * 10.0).round() as f32 / 10.0)
 }
 
-fn read_cpu_temp_celsius() -> Option<f32> {
-    let entries = fs::read_dir("/sys/class/thermal").ok()?;
-    let mut best: Option<(u8, f32)> = None;
+fn best_thermal_zone_temp_path() -> Option<&'static Path> {
+    THERMAL_ZONE_TEMP_PATH
+        .get_or_init(|| {
+            let entries = fs::read_dir("/sys/class/thermal").ok()?;
+            let mut best: Option<(u8, PathBuf)> = None;
+            let mut buf = [0u8; 64];
 
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue };
-        if !name_str.starts_with("thermal_zone") {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(raw_temp) = fs::read_to_string(path.join("temp")) else { continue };
-        let Ok(milli_c) = raw_temp.trim().parse::<i64>() else { continue };
-        if !(10_000..=125_000).contains(&milli_c) {
-            continue;
-        }
-        let c = ((milli_c as f32 / 1000.0) * 10.0).round() / 10.0;
-        let kind = fs::read_to_string(path.join("type"))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let prio = if kind.contains("x86_pkg_temp") || kind.contains("tctl") || kind.contains("cpu") {
-            3
-        } else if kind.contains("core") || kind.contains("soc") || kind.contains("acpitz") {
-            2
-        } else {
-            1
-        };
-        if best.is_none_or(|(p, _)| prio > p) {
-            best = Some((prio, c));
-        }
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.starts_with("thermal_zone") {
+                    continue;
+                }
+                let path = entry.path();
+                let temp_path = path.join("temp");
+                let Some(raw_temp) = read_small_str(&temp_path, &mut buf) else {
+                    continue;
+                };
+                let Ok(milli_c) = raw_temp.trim().parse::<i64>() else {
+                    continue;
+                };
+                if !(10_000..=125_000).contains(&milli_c) {
+                    continue;
+                }
+                let kind = read_small_str(&path.join("type"), &mut buf)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let prio = if kind.contains("x86_pkg_temp")
+                    || kind.contains("tctl")
+                    || kind.contains("cpu")
+                {
+                    3
+                } else if kind.contains("core") || kind.contains("soc") || kind.contains("acpitz") {
+                    2
+                } else {
+                    1
+                };
+                if best.as_ref().is_none_or(|(p, _)| prio > *p) {
+                    best = Some((prio, temp_path));
+                }
+            }
+            best.map(|(_, p)| p)
+        })
+        .as_deref()
+}
+
+fn read_cpu_temp_celsius() -> Option<f32> {
+    let temp_path = best_thermal_zone_temp_path()?;
+    let mut buf = [0u8; 32];
+    let raw = read_small_str(temp_path, &mut buf)?;
+    let milli_c = raw.trim().parse::<i64>().ok()?;
+    if !(10_000..=125_000).contains(&milli_c) {
+        return None;
     }
-    best.map(|(_, c)| c)
+    Some(((milli_c as f32 / 1000.0) * 10.0).round() / 10.0)
 }
 
 fn read_mem_mib() -> (Option<u64>, Option<u64>) {
-    let Ok(content) = fs::read_to_string("/proc/meminfo") else {
+    let mut buf = [0u8; 512];
+    let Some(content) = read_small_str(Path::new("/proc/meminfo"), &mut buf) else {
         return (None, None);
     };
     let mut total_kib = None;
     let mut avail_kib = None;
     for line in content.lines().take(10) {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total_kib = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+            total_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
         } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail_kib = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+            avail_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+        }
+        if total_kib.is_some() && avail_kib.is_some() {
+            break;
         }
     }
     match (total_kib, avail_kib) {
@@ -551,7 +661,10 @@ fn read_gpsd_location() -> Option<LocationInfo> {
         if !line.contains("\"TPV\"") {
             continue;
         }
-        if let (Some(lat), Some(lng)) = (json_f64(&line, "lat"), json_f64(&line, "lon")) {
+        if let (Some(lat), Some(lng)) = (json_f64(&line, "lat"), json_f64(&line, "lon"))
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lng)
+        {
             let acc = json_f64(&line, "epx").map(|v| v as f32);
             return Some(LocationInfo {
                 lat,
@@ -585,13 +698,25 @@ fn read_geoclue_location() -> Option<LocationInfo> {
         } else if let Some(v) = trimmed.strip_prefix("Longitude:") {
             lng = v.trim().trim_end_matches('°').trim().parse::<f64>().ok();
         } else if let Some(v) = trimmed.strip_prefix("Accuracy:") {
-            acc = v.split_whitespace().next().and_then(|n| n.parse::<f32>().ok());
+            acc = v
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<f32>().ok());
         }
     }
 
+    let (lat, lng) = (lat?, lng?);
+    if !lat.is_finite()
+        || !lng.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lng)
+    {
+        return None;
+    }
+
     Some(LocationInfo {
-        lat: lat?,
-        lng: lng?,
+        lat,
+        lng,
         accuracy_m: acc,
         label: Some("GeoClue2".to_string()),
         source: LocationSource::OsLocation,
@@ -608,23 +733,23 @@ pub fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
         }
     }
 
-    if aps.len() < 2 {
-        if let Some(wlan) = find_wifi_interface() {
-            let dump = scan_via_iw(&wlan, true);
-            if dump.len() > aps.len() {
-                aps = dump;
-            }
-            if aps.len() < 2 {
-                let active = scan_via_iw(&wlan, false);
-                if active.len() > aps.len() {
-                    aps = active;
-                }
+    if aps.len() < 2
+        && let Some(wlan) = find_wifi_interface()
+    {
+        let dump = scan_via_iw(&wlan, true);
+        if dump.len() > aps.len() {
+            aps = dump;
+        }
+        if aps.len() < 2 {
+            let active = scan_via_iw(&wlan, false);
+            if active.len() > aps.len() {
+                aps = active;
             }
         }
     }
 
     aps.retain(|ap| !is_locally_administered_mac(&ap.mac_address));
-    aps.sort_by(|a, b| b.signal_strength.cmp(&a.signal_strength));
+    aps.sort_by_key(|a| std::cmp::Reverse(a.signal_strength));
     aps.dedup_by(|a, b| a.mac_address.eq_ignore_ascii_case(&b.mac_address));
     aps.truncate(25);
     aps
@@ -634,10 +759,11 @@ fn find_wifi_interface() -> Option<String> {
     let entries = fs::read_dir("/sys/class/net").ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.join("wireless").exists() || path.join("phy80211").exists() {
-            if let Some(name) = entry.file_name().to_str() {
-                return Some(name.to_string());
-            }
+        if (path.join("wireless").exists() || path.join("phy80211").exists())
+            && let Some(name) = entry.file_name().to_str()
+            && is_safe_iface_name(name)
+        {
+            return Some(name.to_string());
         }
     }
     None
@@ -645,9 +771,31 @@ fn find_wifi_interface() -> Option<String> {
 
 fn scan_via_nmcli(rescan: bool) -> Vec<WifiAccessPoint> {
     let args: &[&str] = if rescan {
-        &["-t", "-e", "no", "-f", "BSSID,SIGNAL,FREQ", "dev", "wifi", "list", "--rescan", "yes"]
+        &[
+            "-t",
+            "-e",
+            "no",
+            "-f",
+            "BSSID,SIGNAL,FREQ",
+            "dev",
+            "wifi",
+            "list",
+            "--rescan",
+            "yes",
+        ]
     } else {
-        &["-t", "-e", "no", "-f", "BSSID,SIGNAL,FREQ", "dev", "wifi", "list", "--rescan", "no"]
+        &[
+            "-t",
+            "-e",
+            "no",
+            "-f",
+            "BSSID,SIGNAL,FREQ",
+            "dev",
+            "wifi",
+            "list",
+            "--rescan",
+            "no",
+        ]
     };
 
     let Ok(out) = Command::new("nmcli").args(args).output() else {
@@ -796,7 +944,9 @@ pub fn trigger_power_action(action: PowerAction) -> Result<String, String> {
                     std::thread::sleep(Duration::from_millis(350));
                     if Command::new(cmd).arg(arg).status().is_err() {
                         let _ = match action {
-                            PowerAction::Shutdown => Command::new("shutdown").args(["-h", "now"]).status(),
+                            PowerAction::Shutdown => {
+                                Command::new("shutdown").args(["-h", "now"]).status()
+                            }
                             PowerAction::Reboot => Command::new("reboot").status(),
                             _ => Ok(std::process::ExitStatus::default()),
                         };

@@ -35,14 +35,14 @@ fn build_root_store(ca_override: Option<&Path>) -> Result<RootCertStore, String>
 
     for candidate in SYSTEM_CA_PATHS {
         let p = Path::new(candidate);
-        if p.is_file() {
-            if let Ok(certs) = load_pem_certs(p) {
-                for c in certs {
-                    let _ = roots.add(c);
-                }
-                if !roots.is_empty() {
-                    return Ok(roots);
-                }
+        if p.is_file()
+            && let Ok(certs) = load_pem_certs(p)
+        {
+            for c in certs {
+                let _ = roots.add(c);
+            }
+            if !roots.is_empty() {
+                return Ok(roots);
             }
         }
     }

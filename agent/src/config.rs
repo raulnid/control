@@ -4,7 +4,7 @@ use std::path::PathBuf;
 /// Minimal zero-dependency configuration parsed from CLI args & environment variables.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Base URL of the control API server, e.g. `http://127.0.0.1:8080` or `https://control.example.com`.
+    /// Base URL of the control API server, e.g. `http://127.0.0.1:8080` or `https://agent.control.example.com`.
     pub server_url: String,
     /// Optional explicit device ID override (defaults to hashed machine-id).
     pub device_id: Option<String>,
@@ -22,8 +22,6 @@ pub struct Config {
     pub disable_wps: bool,
     /// Disable IP-based geolocation fallback.
     pub disable_ip_geo: bool,
-    /// Force HTTP/2 (h2c on plain HTTP; ALPN h2 on HTTPS).
-    pub prefer_http2: bool,
     /// Optional mTLS client certificate PEM path (for step-ca).
     pub tls_cert: Option<PathBuf>,
     /// Optional mTLS client private key PEM path (for step-ca).
@@ -58,10 +56,18 @@ impl Config {
                 .unwrap_or_else(|| "https://api.beacondb.net/v1/geolocate".to_string()),
             disable_wps: env_bool("CONTROL_NO_WPS"),
             disable_ip_geo: env_bool("CONTROL_NO_IP_GEO"),
-            prefer_http2: env_bool("CONTROL_HTTP2"),
-            tls_cert: env::var("CONTROL_TLS_CERT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
-            tls_key: env::var("CONTROL_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
-            tls_ca: env::var("CONTROL_TLS_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+            tls_cert: env::var("CONTROL_TLS_CERT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            tls_key: env::var("CONTROL_TLS_KEY")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            tls_ca: env::var("CONTROL_TLS_CA")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             dry_run_power: env_bool("CONTROL_DRY_RUN_POWER"),
             lock_memory: env_bool("CONTROL_LOCK_MEMORY"),
             disable_auto_update: env_bool("CONTROL_NO_AUTO_UPDATE"),
@@ -96,15 +102,17 @@ impl Config {
                         .map_err(|_| "--location-interval must be a positive integer")?;
                 }
                 "--location" => {
-                    cfg.static_location = Some(parse_static_location(&next_val(&mut args, "--location")?)?);
+                    cfg.static_location =
+                        Some(parse_static_location(&next_val(&mut args, "--location")?)?);
                 }
                 "--wps-url" => {
                     cfg.wps_url = next_val(&mut args, "--wps-url")?;
                 }
                 "--no-wps" => cfg.disable_wps = true,
                 "--no-ip-geo" => cfg.disable_ip_geo = true,
-                "--http2" => cfg.prefer_http2 = true,
-                "--tls-cert" => cfg.tls_cert = Some(PathBuf::from(next_val(&mut args, "--tls-cert")?)),
+                "--tls-cert" => {
+                    cfg.tls_cert = Some(PathBuf::from(next_val(&mut args, "--tls-cert")?))
+                }
                 "--tls-key" => cfg.tls_key = Some(PathBuf::from(next_val(&mut args, "--tls-key")?)),
                 "--tls-ca" => cfg.tls_ca = Some(PathBuf::from(next_val(&mut args, "--tls-ca")?)),
                 "--dry-run-power" => cfg.dry_run_power = true,
@@ -114,7 +122,25 @@ impl Config {
             }
         }
 
-        cfg.server_url = cfg.server_url.trim_end_matches('/').to_string();
+        cfg.server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
+        if !cfg.server_url.starts_with("http://") && !cfg.server_url.starts_with("https://") {
+            return Err(format!(
+                "invalid --server URL '{}': must start with http:// or https://",
+                cfg.server_url
+            ));
+        }
+        if cfg.server_url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err("invalid whitespace/control characters in --server URL".to_string());
+        }
+
+        if let Some(ref id) = cfg.device_id
+            && !is_valid_device_id(id)
+        {
+            return Err(format!(
+                "invalid --device-id '{id}': must be 1..=64 ASCII [A-Za-z0-9._-]"
+            ));
+        }
+
         if cfg.interval_secs == 0 {
             cfg.interval_secs = 5;
         }
@@ -123,6 +149,16 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+pub fn is_valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn next_val(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
@@ -144,7 +180,7 @@ fn env_bool(key: &str) -> bool {
     )
 }
 
-fn parse_static_location(raw: &str) -> Result<(f64, f64, Option<String>), String> {
+pub fn parse_static_location(raw: &str) -> Result<(f64, f64, Option<String>), String> {
     let mut parts = raw.splitn(3, ',');
     let lat: f64 = parts
         .next()
@@ -158,12 +194,16 @@ fn parse_static_location(raw: &str) -> Result<(f64, f64, Option<String>), String
         .trim()
         .parse()
         .map_err(|_| "invalid longitude in --location".to_string())?;
-    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+    if !lat.is_finite()
+        || !lng.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lng)
+    {
         return Err("coordinates out of range in --location".to_string());
     }
     let label = parts
         .next()
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().chars().take(128).collect::<String>())
         .filter(|s| !s.is_empty());
     Ok((lat, lng, label))
 }
@@ -185,7 +225,6 @@ fn print_help() {
                --wps-url <URL>          Wi-Fi WPS endpoint [default: https://api.beacondb.net/v1/geolocate]\n\
                --no-wps                 Disable Wi-Fi BSSID positioning [env: CONTROL_NO_WPS]\n\
                --no-ip-geo              Disable IP geolocation fallback [env: CONTROL_NO_IP_GEO]\n\
-               --http2                  Use HTTP/2 streaming (h2c on http, h2 on https) [env: CONTROL_HTTP2]\n\
                --tls-cert <PATH>        Client mTLS cert PEM (step-ca) [env: CONTROL_TLS_CERT]\n\
                --tls-key <PATH>         Client mTLS key PEM (step-ca) [env: CONTROL_TLS_KEY]\n\
                --tls-ca <PATH>          Custom CA cert PEM (step-ca) [env: CONTROL_TLS_CA]\n\
@@ -195,4 +234,28 @@ fn print_help() {
            -h, --help                   Show this help",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_location_parsing() {
+        let (lat, lng, lbl) = parse_static_location("40.4168, -3.7038, Home").unwrap();
+        assert!((lat - 40.4168).abs() < 1e-6);
+        assert!((lng - -3.7038).abs() < 1e-6);
+        assert_eq!(lbl.as_deref(), Some("Home"));
+
+        assert!(parse_static_location("NaN,0").is_err());
+        assert!(parse_static_location("95.0,0").is_err());
+        assert!(parse_static_location("10.0,190.0").is_err());
+    }
+
+    #[test]
+    fn device_id_validation_blocks_header_injection() {
+        assert!(is_valid_device_id("dev-1562f7f1890a"));
+        assert!(!is_valid_device_id("dev-1\r\nX-Injected: true"));
+        assert!(!is_valid_device_id("../root"));
+    }
 }

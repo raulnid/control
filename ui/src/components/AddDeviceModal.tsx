@@ -1,18 +1,26 @@
 import { useState } from "react";
 import { motion } from "framer-motion";
 import { Check, Copy, Terminal, X } from "lucide-react";
+import type { HealthInfo } from "../types";
 
 interface AddDeviceModalProps {
+  health: HealthInfo | null;
   onClose: () => void;
 }
 
-export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
+type Mode = "mtls" | "local";
+
+export function AddDeviceModal({ health, onClose }: AddDeviceModalProps) {
+  const [mode, setMode] = useState<Mode>("mtls");
   const [copied, setCopied] = useState<string | null>(null);
   const origin =
     typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
+  const domain = health?.device_domain ?? "devices.example.com";
+  const caFlag = health?.step_ca_url ? "" : " --step-ca-url https://ca.example.com";
 
-  const tokenCmd = `kubectl -n step-ca exec deploy/step-ca -- step ca token <hostname>.devices.xzr.es --ca-url https://step-ca.step-ca.svc.cluster.local:9000 --root /home/step/certs/root_ca.crt --provisioner devices --password-file /home/step/devices/password`;
-  const oneLineMtls = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --step-token <TOKEN> --enable-wol --watchdog`;
+  const tokenCmd = `step ca token <hostname>.${domain} --provisioner devices`;
+  const oneLineMtls = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --step-token <TOKEN>${caFlag} --enable-wol`;
+  const oneLineLocal = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --enable-wol`;
   const uninstallCmd = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --uninstall`;
 
   function copy(key: string, text: string) {
@@ -60,49 +68,100 @@ export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
         </div>
 
         <div className="p-5 space-y-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[12px]">
-              <span className="font-medium text-[#37352F] dark:text-[#E2E2DF]">
-                1. Generate a one-time token (on your admin machine)
-              </span>
-              <button
-                onClick={() => copy("tok", tokenCmd)}
-                className="flex items-center gap-1 text-[11px] text-[#787774] hover:text-[#1F1F1D] dark:hover:text-white cursor-pointer"
-              >
-                {copied === "tok" ? (
-                  <Check className="w-3 h-3 text-emerald-500" />
-                ) : (
-                  <Copy className="w-3 h-3" />
-                )}
-                <span>{copied === "tok" ? "Copied" : "Copy"}</span>
-              </button>
-            </div>
-            <pre className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#191918] border border-[#ECECE8] dark:border-[#2E2E2C] text-[12px] font-mono text-[#1F1F1D] dark:text-[#E5E5E2] overflow-x-auto">
-              {tokenCmd}
-            </pre>
+          {/* Mode selector */}
+          <div className="grid grid-cols-2 p-[3px] rounded-[10px] bg-black/[0.05] dark:bg-white/[0.075]">
+            {(
+              [
+                ["mtls", "mTLS (step-ca)"],
+                ["local", "Quick Start (LAN)"],
+              ] as [Mode, string][]
+            ).map(([value, label]) => {
+              const active = mode === value;
+              return (
+                <button
+                  key={value}
+                  onClick={() => setMode(value)}
+                  className={`relative py-[5px] text-[12px] font-medium rounded-[7px] transition-colors cursor-pointer ${
+                    active
+                      ? "bg-white dark:bg-[#3A3A3C] text-[#1C1C1E] dark:text-[#F5F5F7] shadow-[0_1px_3px_rgba(0,0,0,0.12)]"
+                      : "text-[#636366] dark:text-[#98989D] hover:text-[#1C1C1E] dark:hover:text-[#F5F5F7]"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[12px]">
-              <span className="font-medium text-[#37352F] dark:text-[#E2E2DF]">
-                2. Install & enroll on the target Linux device
-              </span>
-              <button
-                onClick={() => copy("mtls", oneLineMtls)}
-                className="flex items-center gap-1 text-[11px] text-[#787774] hover:text-[#1F1F1D] dark:hover:text-white cursor-pointer"
-              >
-                {copied === "mtls" ? (
-                  <Check className="w-3 h-3 text-emerald-500" />
-                ) : (
-                  <Copy className="w-3 h-3" />
-                )}
-                <span>{copied === "mtls" ? "Copied" : "Copy"}</span>
-              </button>
+          {mode === "mtls" ? (
+            <>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="font-medium text-[#37352F] dark:text-[#E2E2DF]">
+                    1. Mint a one-time enrollment token
+                  </span>
+                  <button
+                    onClick={() => copy("tok", tokenCmd)}
+                    className="flex items-center gap-1 text-[11px] text-[#787774] hover:text-[#1F1F1D] dark:hover:text-white cursor-pointer"
+                  >
+                    {copied === "tok" ? (
+                      <Check className="w-3 h-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copied === "tok" ? "Copied" : "Copy"}</span>
+                  </button>
+                </div>
+                <pre className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#191918] border border-[#ECECE8] dark:border-[#2E2E2C] text-[12px] font-mono text-[#1F1F1D] dark:text-[#E5E5E2] overflow-x-auto">
+                  {tokenCmd}
+                </pre>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="font-medium text-[#37352F] dark:text-[#E2E2DF]">
+                    2. Install & enroll on the target Linux device
+                  </span>
+                  <button
+                    onClick={() => copy("mtls", oneLineMtls)}
+                    className="flex items-center gap-1 text-[11px] text-[#787774] hover:text-[#1F1F1D] dark:hover:text-white cursor-pointer"
+                  >
+                    {copied === "mtls" ? (
+                      <Check className="w-3 h-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copied === "mtls" ? "Copied" : "Copy"}</span>
+                  </button>
+                </div>
+                <pre className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#191918] border border-[#ECECE8] dark:border-[#2E2E2C] text-[11.5px] font-mono text-[#1F1F1D] dark:text-[#E5E5E2] overflow-x-auto">
+                  {oneLineMtls}
+                </pre>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="font-medium text-[#37352F] dark:text-[#E2E2DF]">
+                  Install & connect directly (no mTLS)
+                </span>
+                <button
+                  onClick={() => copy("local", oneLineLocal)}
+                  className="flex items-center gap-1 text-[11px] text-[#787774] hover:text-[#1F1F1D] dark:hover:text-white cursor-pointer"
+                >
+                  {copied === "local" ? (
+                    <Check className="w-3 h-3 text-emerald-500" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>{copied === "local" ? "Copied" : "Copy"}</span>
+                </button>
+              </div>
+              <pre className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#191918] border border-[#ECECE8] dark:border-[#2E2E2C] text-[11.5px] font-mono text-[#1F1F1D] dark:text-[#E5E5E2] overflow-x-auto">
+                {oneLineLocal}
+              </pre>
             </div>
-            <pre className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#191918] border border-[#ECECE8] dark:border-[#2E2E2C] text-[11.5px] font-mono text-[#1F1F1D] dark:text-[#E5E5E2] overflow-x-auto">
-              {oneLineMtls}
-            </pre>
-          </div>
+          )}
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[12px]">
@@ -127,10 +186,9 @@ export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
           </div>
 
           <p className="text-[11.5px] text-[#787774] dark:text-[#9B9A97] leading-relaxed">
-            Installs <span className="font-mono">/usr/local/bin/control-agent</span>,
-            enrolls a <span className="font-mono">step-ca</span> client certificate in{" "}
-            <span className="font-mono">/etc/control/</span>, and configures a 12h
-            auto-renewal timer + RAM-locked, OOM-immune systemd unit.
+            Installs <span className="font-mono">/usr/local/bin/control-agent</span> and a
+            hardened systemd unit. Add <span className="font-mono">--watchdog</span> on headless
+            servers for RAM-locked OOM immunity and 30s hardware watchdog recovery.
           </p>
         </div>
       </motion.div>

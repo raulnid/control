@@ -153,7 +153,7 @@ pub enum PowerAction {
     ForceReboot,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ServerFrame {
     Ack,
     Ping,
@@ -195,31 +195,32 @@ pub fn push_escaped(out: &mut String, s: &str) {
     out.push('"');
 }
 
-pub fn encode_telemetry_frame(kind: &str, p: &TelemetryPayload) -> String {
-    let mut s = String::with_capacity(512);
+/// Write a telemetry or hello NDJSON frame directly into a reusable caller-owned buffer.
+pub fn encode_telemetry_frame_into(s: &mut String, kind: &str, p: &TelemetryPayload) {
+    s.clear();
     s.push_str("{\"type\":\"");
     s.push_str(kind);
     s.push_str("\",\"device_id\":");
-    push_escaped(&mut s, &p.device_id);
+    push_escaped(s, &p.device_id);
     s.push_str(",\"hostname\":");
-    push_escaped(&mut s, &p.hostname);
+    push_escaped(s, &p.hostname);
     s.push_str(",\"os\":");
-    push_escaped(&mut s, &p.os);
+    push_escaped(s, &p.os);
     s.push_str(",\"arch\":");
-    push_escaped(&mut s, p.arch);
+    push_escaped(s, p.arch);
     s.push_str(",\"agent_version\":");
-    push_escaped(&mut s, p.agent_version);
+    push_escaped(s, p.agent_version);
     if let Some(sha) = &p.binary_sha256 {
         s.push_str(",\"binary_sha256\":");
-        push_escaped(&mut s, sha);
+        push_escaped(s, sha);
     }
     if let Some(k) = &p.kernel {
         s.push_str(",\"kernel\":");
-        push_escaped(&mut s, k);
+        push_escaped(s, k);
     }
     if let Some(m) = &p.model {
         s.push_str(",\"model\":");
-        push_escaped(&mut s, m);
+        push_escaped(s, m);
     }
     s.push_str(",\"default_kind\":\"");
     s.push_str(p.default_kind.as_str());
@@ -227,31 +228,31 @@ pub fn encode_telemetry_frame(kind: &str, p: &TelemetryPayload) -> String {
 
     if let Some(n) = &p.network {
         s.push_str(",\"network\":{\"local_ip\":");
-        push_escaped(&mut s, &n.local_ip);
+        push_escaped(s, &n.local_ip);
         s.push_str(",\"interface\":");
-        push_escaped(&mut s, &n.interface);
+        push_escaped(s, &n.interface);
         s.push_str(",\"connection_kind\":\"");
         s.push_str(n.connection_kind.as_str());
         s.push('"');
         if let Some(ssid) = &n.ssid {
             s.push_str(",\"ssid\":");
-            push_escaped(&mut s, ssid);
+            push_escaped(s, ssid);
         }
         if let Some(mac) = &n.mac_address {
             s.push_str(",\"mac_address\":");
-            push_escaped(&mut s, mac);
+            push_escaped(s, mac);
         }
         if let Some(bcast) = &n.broadcast_ip {
             s.push_str(",\"broadcast_ip\":");
-            push_escaped(&mut s, bcast);
+            push_escaped(s, bcast);
         }
         if let Some(sub) = &n.subnet_prefix {
             s.push_str(",\"subnet_prefix\":");
-            push_escaped(&mut s, sub);
+            push_escaped(s, sub);
         }
         if let Some(vpn) = &n.vpn_ip {
             s.push_str(",\"vpn_ip\":");
-            push_escaped(&mut s, vpn);
+            push_escaped(s, vpn);
         }
         s.push('}');
     }
@@ -263,20 +264,27 @@ pub fn encode_telemetry_frame(kind: &str, p: &TelemetryPayload) -> String {
             b.percent,
             b.status.as_str()
         );
-        if let Some(w) = b.power_watts {
+        if let Some(w) = b.power_watts.filter(|v| v.is_finite()) {
             let _ = write!(s, ",\"power_watts\":{w:.1}");
         }
         s.push('}');
     }
 
-    if let Some(l) = &p.location {
-        let _ = write!(s, ",\"location\":{{\"lat\":{:.6},\"lng\":{:.6}", l.lat, l.lng);
-        if let Some(acc) = l.accuracy_m {
+    if let Some(l) = &p.location
+        && l.lat.is_finite()
+        && l.lng.is_finite()
+    {
+        let _ = write!(
+            s,
+            ",\"location\":{{\"lat\":{:.6},\"lng\":{:.6}",
+            l.lat, l.lng
+        );
+        if let Some(acc) = l.accuracy_m.filter(|v| v.is_finite()) {
             let _ = write!(s, ",\"accuracy_m\":{acc:.1}");
         }
         if let Some(lbl) = &l.label {
             s.push_str(",\"label\":");
-            push_escaped(&mut s, lbl);
+            push_escaped(s, lbl);
         }
         let _ = write!(
             s,
@@ -291,13 +299,13 @@ pub fn encode_telemetry_frame(kind: &str, p: &TelemetryPayload) -> String {
         ",\"footprint\":{{\"rss_kib\":{},\"uptime_secs\":{}",
         p.footprint.rss_kib, p.footprint.uptime_secs
     );
-    if let Some(load) = p.footprint.load_avg_1m {
+    if let Some(load) = p.footprint.load_avg_1m.filter(|v| v.is_finite()) {
         let _ = write!(s, ",\"load_avg_1m\":{load:.2}");
     }
-    if let Some(cpu) = p.footprint.cpu_percent {
+    if let Some(cpu) = p.footprint.cpu_percent.filter(|v| v.is_finite()) {
         let _ = write!(s, ",\"cpu_percent\":{cpu:.1}");
     }
-    if let Some(temp) = p.footprint.temp_celsius {
+    if let Some(temp) = p.footprint.temp_celsius.filter(|v| v.is_finite()) {
         let _ = write!(s, ",\"temp_celsius\":{temp:.1}");
     }
     if let Some(mu) = p.footprint.mem_used_mib {
@@ -306,90 +314,120 @@ pub fn encode_telemetry_frame(kind: &str, p: &TelemetryPayload) -> String {
     if let Some(mt) = p.footprint.mem_total_mib {
         let _ = write!(s, ",\"mem_total_mib\":{mt}");
     }
-    if let Some(du) = p.footprint.disk_used_gib {
+    if let Some(du) = p.footprint.disk_used_gib.filter(|v| v.is_finite()) {
         let _ = write!(s, ",\"disk_used_gib\":{du:.1}");
     }
-    if let Some(dt) = p.footprint.disk_total_gib {
+    if let Some(dt) = p.footprint.disk_total_gib.filter(|v| v.is_finite()) {
         let _ = write!(s, ",\"disk_total_gib\":{dt:.1}");
     }
-    let _ = write!(s, "}},\"timestamp\":{}}}\n", p.timestamp);
-    s
+    let _ = writeln!(s, "}},\"timestamp\":{}}}", p.timestamp);
 }
 
-pub fn encode_heartbeat(timestamp: u64, rss_kib: u64) -> String {
-    format!("{{\"type\":\"heartbeat\",\"timestamp\":{timestamp},\"rss_kib\":{rss_kib}}}\n")
+pub fn encode_heartbeat_into(s: &mut String, timestamp: u64, rss_kib: u64) {
+    s.clear();
+    let _ = writeln!(
+        s,
+        "{{\"type\":\"heartbeat\",\"timestamp\":{timestamp},\"rss_kib\":{rss_kib}}}"
+    );
 }
 
-pub fn encode_command_result(command_id: &str, ok: bool, message: &str) -> String {
-    let mut s = String::with_capacity(128);
+pub fn encode_command_result_into(s: &mut String, command_id: &str, ok: bool, message: &str) {
+    s.clear();
     s.push_str("{\"type\":\"command_result\",\"command_id\":");
-    push_escaped(&mut s, command_id);
+    push_escaped(s, command_id);
     let _ = write!(s, ",\"ok\":{ok},\"message\":");
-    push_escaped(&mut s, message);
+    push_escaped(s, message);
     s.push_str("}\n");
-    s
 }
 
-/// Minimal flat/nested JSON string field reader (handles escapes).
+/// Find the value slice immediately following `"key" :` (ensuring key boundary precedes `"`).
+fn find_json_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut pos = 0usize;
+
+    while pos + kbytes.len() + 2 < bytes.len() {
+        let rel = json[pos..].find('"')?;
+        let q = pos + rel;
+        let key_start = q + 1;
+        let key_end = key_start + kbytes.len();
+        if key_end < bytes.len() && &bytes[key_start..key_end] == kbytes && bytes[key_end] == b'"' {
+            // Ensure this `"` is a key delimiter (preceded by `{`, `,`, or whitespace), not inside a value
+            let prev = bytes[..q]
+                .iter()
+                .rev()
+                .find(|&&b| !b.is_ascii_whitespace())
+                .copied();
+            if matches!(prev, Some(b'{') | Some(b',')) {
+                let rest = json[key_end + 1..].trim_start();
+                if let Some(after_colon) = rest.strip_prefix(':') {
+                    return Some(after_colon.trim_start());
+                }
+            }
+        }
+        pos = key_start;
+    }
+    None
+}
+
+/// Minimal flat/nested JSON string field reader (handles escapes including `\uXXXX`).
 pub fn json_str(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let mut search = json;
-    while let Some(idx) = search.find(&pat) {
-        let rest = search[idx + pat.len()..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let val = after_colon.trim_start();
-            if let Some(mut chars) = val.strip_prefix('"').map(str::chars) {
-                let mut out = String::new();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => return Some(out),
-                        '\\' => {
-                            if let Some(esc) = chars.next() {
-                                match esc {
-                                    '"' => out.push('"'),
-                                    '\\' => out.push('\\'),
-                                    'n' => out.push('\n'),
-                                    'r' => out.push('\r'),
-                                    't' => out.push('\t'),
-                                    other => out.push(other),
-                                }
-                            }
+    let val = find_json_value(json, key)?;
+    let mut chars = val.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = [0u8; 4];
+                    for slot in &mut hex {
+                        let ch = chars.next()?;
+                        if !ch.is_ascii_hexdigit() {
+                            return None;
                         }
-                        c => out.push(c),
+                        *slot = ch as u8;
+                    }
+                    let hex_str = std::str::from_utf8(&hex).ok()?;
+                    let code = u32::from_str_radix(hex_str, 16).ok()?;
+                    if let Some(decoded) = char::from_u32(code) {
+                        out.push(decoded);
                     }
                 }
-            }
+                other => out.push(other),
+            },
+            c => out.push(c),
         }
-        search = &search[idx + pat.len()..];
     }
     None
 }
 
+/// Read a finite JSON float field (accepts both JSON numbers like `39.46` and quoted floats `"39.46"`).
 pub fn json_f64(json: &str, key: &str) -> Option<f64> {
-    let pat = format!("\"{key}\"");
-    let mut search = json;
-    while let Some(idx) = search.find(&pat) {
-        let rest = search[idx + pat.len()..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let val = after_colon.trim_start();
-            let end = val
-                .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-                .unwrap_or(val.len());
-            if end > 0 {
-                if let Ok(num) = val[..end].parse::<f64>() {
-                    return Some(num);
-                }
-            }
-        }
-        search = &search[idx + pat.len()..];
+    let val = find_json_value(json, key)?;
+    if let Some(quoted) = val.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        let num = quoted[..end].trim().parse::<f64>().ok()?;
+        return num.is_finite().then_some(num);
     }
-    None
+    let end = val
+        .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+        .unwrap_or(val.len());
+    if end == 0 {
+        return None;
+    }
+    let num = val[..end].parse::<f64>().ok()?;
+    num.is_finite().then_some(num)
 }
 
 pub fn json_bool(json: &str, key: &str) -> Option<bool> {
-    let pat = format!("\"{key}\"");
-    let idx = json.find(&pat)?;
-    let rest = json[idx + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = find_json_value(json, key)?;
     if rest.starts_with("true") {
         Some(true)
     } else if rest.starts_with("false") {
@@ -436,15 +474,18 @@ pub fn parse_server_frame(line: &str) -> Option<ServerFrame> {
 pub fn parse_mac(mac: &str) -> Result<[u8; 6], &'static str> {
     let mut bytes = [0u8; 6];
     let mut count = 0;
-    for part in mac.split(|c| c == ':' || c == '-') {
-        if count >= 6 {
-            return Err("MAC address must have 6 octets");
+    for part in mac.split([':', '-']) {
+        if count >= 6 || part.len() != 2 {
+            return Err("MAC address must have 6 two-digit hex octets");
         }
         bytes[count] = u8::from_str_radix(part, 16).map_err(|_| "invalid hex in MAC")?;
         count += 1;
     }
     if count != 6 {
-        return Err("MAC address must have 6 octets");
+        return Err("MAC address must have 6 two-digit hex octets");
+    }
+    if bytes == [0; 6] || bytes == [0xFF; 6] {
+        return Err("MAC address cannot be all-zero or broadcast");
     }
     Ok(bytes)
 }
@@ -457,4 +498,59 @@ pub fn build_wol_packet(mac: [u8; 6]) -> [u8; 102] {
         pkt[off..off + 6].copy_from_slice(&mac);
     }
     pkt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_server_frames() {
+        assert_eq!(
+            parse_server_frame(r#"{"type":"ack","server_time":123}"#),
+            Some(ServerFrame::Ack)
+        );
+        assert_eq!(
+            parse_server_frame(r#"{"type":"ping","timestamp":123}"#),
+            Some(ServerFrame::Ping)
+        );
+        assert_eq!(
+            parse_server_frame(
+                r#"{"type":"power_command","command_id":"cmd-1","action":"force_reboot"}"#
+            ),
+            Some(ServerFrame::PowerCommand {
+                command_id: "cmd-1".into(),
+                action: PowerAction::ForceReboot,
+            })
+        );
+        assert_eq!(
+            parse_server_frame(
+                r#"{"type":"self_update","command_id":"cmd-2","path":"/api/v1/agent/binary/x86_64","sha256":"abc"}"#
+            ),
+            Some(ServerFrame::SelfUpdate {
+                command_id: "cmd-2".into(),
+                path: "/api/v1/agent/binary/x86_64".into(),
+                sha256: "abc".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn json_extractors_handle_quotes_escapes_and_boundaries() {
+        let doc = r#"{"note":"fake \"type\":\"ack\"","type":"ping","lat":"39.4676","lon":-0.3771,"city":"Val\u00e8ncia"}"#;
+        assert_eq!(json_str(doc, "type").as_deref(), Some("ping"));
+        assert_eq!(json_str(doc, "city").as_deref(), Some("València"));
+        assert!((json_f64(doc, "lat").unwrap() - 39.4676).abs() < 1e-6);
+        assert!((json_f64(doc, "lon").unwrap() - -0.3771).abs() < 1e-6);
+    }
+
+    #[test]
+    fn encodes_command_result_safely() {
+        let mut buf = String::new();
+        encode_command_result_into(&mut buf, "cmd-9", false, "err \"quoted\"\nline2");
+        assert_eq!(
+            buf,
+            "{\"type\":\"command_result\",\"command_id\":\"cmd-9\",\"ok\":false,\"message\":\"err \\\"quoted\\\"\\nline2\"}\n"
+        );
+    }
 }

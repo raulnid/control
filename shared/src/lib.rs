@@ -225,7 +225,9 @@ pub struct DeviceRecord {
 impl DeviceRecord {
     /// Effective location shown on the map: manual pin takes priority over auto location.
     pub fn effective_location(&self) -> Option<&LocationInfo> {
-        self.pinned_location.as_ref().or(self.auto_location.as_ref())
+        self.pinned_location
+            .as_ref()
+            .or(self.auto_location.as_ref())
     }
 }
 
@@ -237,7 +239,7 @@ pub enum UiEvent {
         devices: Vec<DeviceRecord>,
     },
     DeviceUpdated {
-        device: DeviceRecord,
+        device: Box<DeviceRecord>,
     },
     DeviceRemoved {
         device_id: String,
@@ -250,15 +252,60 @@ pub enum UiEvent {
     },
 }
 
-/// Parse a MAC address in `AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF` format.
-pub fn parse_mac(mac: &str) -> Result<[u8; 6], &'static str> {
-    let parts: Vec<&str> = mac.split(|c| c == ':' || c == '-').collect();
-    if parts.len() != 6 {
-        return Err("MAC address must have 6 octets");
+/// Validate a device identifier: 1..=64 safe ASCII characters (`A-Z`, `a-z`, `0-9`, `.`, `_`, `-`).
+pub fn is_valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validate a 64-character hexadecimal SHA-256 string.
+pub fn is_valid_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate WGS84 latitude & longitude are finite and within valid geographic bounds.
+pub fn is_valid_coords(lat: f64, lng: f64) -> bool {
+    lat.is_finite()
+        && lng.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lng)
+}
+
+/// Constant-time byte slice equality check (avoids timing side channels on digest/token checks).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Parse a unicast MAC address in `AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF` format.
+/// Rejects malformed octets, all-zero (`00:00:00:00:00:00`), and broadcast (`FF:FF:FF:FF:FF:FF`).
+pub fn parse_mac(mac: &str) -> Result<[u8; 6], &'static str> {
     let mut bytes = [0u8; 6];
-    for (i, part) in parts.iter().enumerate() {
-        bytes[i] = u8::from_str_radix(part, 16).map_err(|_| "invalid hex octet in MAC address")?;
+    let mut count = 0usize;
+    for part in mac.split([':', '-']) {
+        if count >= 6 || part.len() != 2 {
+            return Err("MAC address must have 6 two-digit hex octets");
+        }
+        bytes[count] =
+            u8::from_str_radix(part, 16).map_err(|_| "invalid hex octet in MAC address")?;
+        count += 1;
+    }
+    if count != 6 {
+        return Err("MAC address must have 6 two-digit hex octets");
+    }
+    if bytes == [0; 6] || bytes == [0xFF; 6] {
+        return Err("MAC address cannot be all-zero or broadcast");
     }
     Ok(bytes)
 }
@@ -274,7 +321,7 @@ pub fn build_wol_packet(mac: [u8; 6]) -> [u8; 102] {
     pkt
 }
 
-/// Tiny zero-dependency streaming SHA-256 (FIPS 180-4) used by both API & agent for binary verification.
+/// Tiny zero-dependency streaming SHA-256 (FIPS 180-4) used for binary verification.
 pub struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
@@ -284,21 +331,23 @@ pub struct Sha256 {
 
 impl Sha256 {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
 
     pub fn new() -> Self {
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -319,15 +368,13 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
+            self.compress(block);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
@@ -367,14 +414,21 @@ impl Sha256 {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (&k, &wi) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -403,5 +457,67 @@ impl Sha256 {
 impl Default for Sha256 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_nist_vectors() {
+        assert_eq!(
+            Sha256::new().finalize_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let mut h = Sha256::new();
+        h.update(b"abc");
+        assert_eq!(
+            h.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let mut h2 = Sha256::new();
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        // Split across arbitrary boundaries to test streaming buffer
+        h2.update(&msg[..13]);
+        h2.update(&msg[13..]);
+        assert_eq!(
+            h2.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn mac_parsing_and_wol_packet() {
+        let mac = parse_mac("D8:BB:C1:4A:90:12").unwrap();
+        assert_eq!(mac, [0xD8, 0xBB, 0xC1, 0x4A, 0x90, 0x12]);
+        assert_eq!(parse_mac("d8-bb-c1-4a-90-12").unwrap(), mac);
+
+        assert!(parse_mac("00:00:00:00:00:00").is_err());
+        assert!(parse_mac("FF:FF:FF:FF:FF:FF").is_err());
+        assert!(parse_mac("D8:BB:C1:4A:90").is_err());
+        assert!(parse_mac("D8:B:C1:4A:90:12").is_err());
+
+        let pkt = build_wol_packet(mac);
+        assert_eq!(&pkt[..6], &[0xFF; 6]);
+        for i in 0..16 {
+            assert_eq!(&pkt[6 + i * 6..6 + (i + 1) * 6], &mac);
+        }
+    }
+
+    #[test]
+    fn validators_and_constant_time_eq() {
+        assert!(is_valid_device_id("dev-abe6540547e4"));
+        assert!(!is_valid_device_id(""));
+        assert!(!is_valid_device_id("../etc/passwd"));
+        assert!(!is_valid_device_id("dev\r\nEvil: 1"));
+        assert!(is_valid_coords(40.4168, -3.7038));
+        assert!(!is_valid_coords(f64::NAN, 0.0));
+        assert!(!is_valid_coords(91.0, 0.0));
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 }

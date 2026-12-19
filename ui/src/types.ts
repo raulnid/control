@@ -109,6 +109,8 @@ export interface HealthInfo {
   devices_total: number;
   agents_connected: number;
   server_rss_kib: number;
+  step_ca_url?: string;
+  device_domain?: string;
 }
 
 export interface ToastItem {

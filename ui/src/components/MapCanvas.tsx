@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import maplibregl from "maplibre-gl";
 import type { DeviceRecord } from "../types";
 import { effectiveLocation } from "../utils";
@@ -24,7 +24,7 @@ interface MapCanvasProps {
   focusTrigger: number;
 }
 
-export function MapCanvas({
+export const MapCanvas = memo(function MapCanvas({
   devices,
   selectedId,
   sidebarOpen,
@@ -249,7 +249,7 @@ export function MapCanvas({
       className="fixed inset-0 w-full h-full bg-[#F2F2F7] dark:bg-[#111113]"
     />
   );
-}
+});
 
 function getOpticalPadding(sidebarOpen: boolean, inspectorOpen: boolean) {
   const isWide = typeof window !== "undefined" && window.innerWidth >= 1024;
@@ -308,6 +308,11 @@ function updatePinElement(
   device: DeviceRecord,
   isSelected: boolean
 ) {
+  const sig = `${device.name}|${device.kind}|${device.online ? 1 : 0}|${isSelected ? 1 : 0}|${device.battery?.percent ?? ""}`;
+  if (root.dataset.sig === sig) {
+    return;
+  }
+  root.dataset.sig = sig;
   root.style.zIndex = isSelected ? "30" : device.online ? "20" : "10";
 
   const ringHtml = device.online
@@ -350,5 +355,6 @@ function escapeHtml(text: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
