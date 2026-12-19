@@ -27,7 +27,7 @@ TLS_CERT="${CONTROL_TLS_CERT:-}"
 TLS_KEY="${CONTROL_TLS_KEY:-}"
 TLS_CA="${CONTROL_TLS_CA:-}"
 STEP_TOKEN="${CONTROL_STEP_TOKEN:-}"
-STEP_CA_URL="${CONTROL_STEP_CA_URL:-https://ca.xzr.es:9000}"
+STEP_CA_URL="${CONTROL_STEP_CA_URL:-https://ca.xzr.es}"
 STEP_SUBJECT="${CONTROL_STEP_SUBJECT:-}"
 ENABLE_WOL="0"
 ENABLE_WATCHDOG="0"
@@ -55,7 +55,7 @@ OPTIONS:
       --no-ip-geo          Disable IP geolocation fallback
       --dry-run-power      Log shutdown/reboot/suspend instead of executing
       --step-token <OTT>   Enroll mTLS client cert from step-ca using a one-time token
-      --step-ca-url <URL>  step-ca URL [default: https://ca.xzr.es:9000]
+      --step-ca-url <URL>  step-ca URL [default: https://ca.xzr.es]
       --step-subject <CN>  Client cert CN/SAN [default: <hostname>.devices.xzr.es]
       --tls-cert <PATH>    Existing client mTLS certificate PEM
       --tls-key <PATH>     Existing client mTLS private key PEM

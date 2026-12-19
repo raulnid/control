@@ -11,7 +11,7 @@ export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
   const origin =
     typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
 
-  const tokenCmd = `step ca token <hostname>.devices.xzr.es --provisioner admin`;
+  const tokenCmd = `kubectl -n step-ca exec deploy/step-ca -- step ca token <hostname>.devices.xzr.es --ca-url https://step-ca.step-ca.svc.cluster.local:9000 --root /home/step/certs/root_ca.crt --provisioner devices --password-file /home/step/devices/password`;
   const oneLineMtls = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --step-token <TOKEN> --enable-wol --watchdog`;
   const uninstallCmd = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --uninstall`;
 
