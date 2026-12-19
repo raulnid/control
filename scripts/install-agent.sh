@@ -3,32 +3,42 @@ set -euo pipefail
 
 # Control Agent Installer & Uninstaller for Linux (systemd)
 # Usage:
-#   curl -fsSL http://your-server:8080/install.sh | sudo bash
-#   sudo ./scripts/install-agent.sh --server http://192.168.1.10:8080
-#   sudo ./scripts/install-agent.sh --uninstall
+#   curl -fsSL https://control.xzr.es/install.sh | sudo bash -s -- --step-token <OTT> --enable-wol --watchdog
+#   sudo ./scripts/install-agent.sh --server https://agent.control.xzr.es --tls-cert ... --tls-key ... --tls-ca ...
+#   curl -fsSL https://control.xzr.es/install.sh | sudo bash -s -- --uninstall
 
 DEFAULT_SERVER="__CONTROL_DEFAULT_SERVER__"
 if [[ "$DEFAULT_SERVER" == __CONTROL_DEFAULT_* ]]; then
   DEFAULT_SERVER=""
 fi
 
+DOWNLOAD_SERVER="__CONTROL_DOWNLOAD_SERVER__"
+if [[ "$DOWNLOAD_SERVER" == __CONTROL_DOWNLOAD_* ]]; then
+  DOWNLOAD_SERVER=""
+fi
+
 SERVER_URL="${CONTROL_SERVER:-$DEFAULT_SERVER}"
 DEVICE_ID="${CONTROL_DEVICE_ID:-}"
 STATIC_LOCATION="${CONTROL_LOCATION:-}"
 BINARY_PATH=""
-ENABLE_HTTP2="${CONTROL_HTTP2:-}"
 NO_IP_GEO="${CONTROL_NO_IP_GEO:-}"
 DRY_RUN_POWER="${CONTROL_DRY_RUN_POWER:-}"
 TLS_CERT="${CONTROL_TLS_CERT:-}"
 TLS_KEY="${CONTROL_TLS_KEY:-}"
 TLS_CA="${CONTROL_TLS_CA:-}"
+STEP_TOKEN="${CONTROL_STEP_TOKEN:-}"
+STEP_CA_URL="${CONTROL_STEP_CA_URL:-https://ca.xzr.es:9000}"
+STEP_SUBJECT="${CONTROL_STEP_SUBJECT:-}"
 ENABLE_WOL="0"
 ENABLE_WATCHDOG="0"
 UNINSTALL="0"
 
 INSTALL_BIN="/usr/local/bin/control-agent"
 ENV_FILE="/etc/default/control-agent"
+CERT_DIR="/etc/control"
 UNIT_FILE="/etc/systemd/system/control-agent.service"
+RENEW_SVC_FILE="/etc/systemd/system/control-cert-renew.service"
+RENEW_TMR_FILE="/etc/systemd/system/control-cert-renew.timer"
 WOL_UDEV_FILE="/etc/udev/rules.d/81-control-wol.rules"
 WATCHDOG_SYSCTL_FILE="/etc/sysctl.d/99-control-crash-recovery.conf"
 WATCHDOG_SYSTEMD_FILE="/etc/systemd/system.conf.d/99-control-watchdog.conf"
@@ -38,16 +48,18 @@ usage() {
 control-agent installer
 
 OPTIONS:
-  -s, --server <URL>       Control API URL (e.g. http://192.168.1.10:8080)
+  -s, --server <URL>       Control agent endpoint URL (e.g. https://agent.control.xzr.es)
       --binary <PATH>      Path to a pre-built control-agent binary
       --device-id <ID>     Override auto-generated device ID
       --location <L,L[,N]> Static lat,lng[,label] for fixed wired servers
-      --http2              Enable HTTP/2 streaming (h2 / h2c)
       --no-ip-geo          Disable IP geolocation fallback
       --dry-run-power      Log shutdown/reboot/suspend instead of executing
-      --tls-cert <PATH>    Client mTLS certificate PEM (step-ca)
-      --tls-key <PATH>     Client mTLS private key PEM (step-ca)
-      --tls-ca <PATH>      Custom CA certificate PEM (step-ca)
+      --step-token <OTT>   Enroll mTLS client cert from step-ca using a one-time token
+      --step-ca-url <URL>  step-ca URL [default: https://ca.xzr.es:9000]
+      --step-subject <CN>  Client cert CN/SAN [default: <hostname>.devices.xzr.es]
+      --tls-cert <PATH>    Existing client mTLS certificate PEM
+      --tls-key <PATH>     Existing client mTLS private key PEM
+      --tls-ca <PATH>      Existing CA root certificate PEM
       --enable-wol         Enable Wake-on-LAN on active Ethernet NIC (udev + ethtool)
       --watchdog           Enable kernel panic auto-reboot & hardware watchdog (30s)
       --uninstall          Stop, disable, and remove control-agent from this machine
@@ -61,21 +73,23 @@ err() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -s|--server)    SERVER_URL="$2"; shift 2 ;;
-    --binary)       BINARY_PATH="$2"; shift 2 ;;
-    --device-id)    DEVICE_ID="$2"; shift 2 ;;
-    --location)     STATIC_LOCATION="$2"; shift 2 ;;
-    --http2)        ENABLE_HTTP2="true"; shift ;;
-    --no-ip-geo)    NO_IP_GEO="true"; shift ;;
-    --dry-run-power) DRY_RUN_POWER="true"; shift ;;
-    --tls-cert)     TLS_CERT="$2"; shift 2 ;;
-    --tls-key)      TLS_KEY="$2"; shift 2 ;;
-    --tls-ca)       TLS_CA="$2"; shift 2 ;;
-    --enable-wol)   ENABLE_WOL="1"; shift ;;
-    --watchdog)     ENABLE_WATCHDOG="1"; shift ;;
-    --uninstall)    UNINSTALL="1"; shift ;;
-    -h|--help)      usage; exit 0 ;;
-    *)              err "Unknown option: $1 (use --help)" ;;
+    -s|--server)       SERVER_URL="$2"; shift 2 ;;
+    --binary)          BINARY_PATH="$2"; shift 2 ;;
+    --device-id)       DEVICE_ID="$2"; shift 2 ;;
+    --location)        STATIC_LOCATION="$2"; shift 2 ;;
+    --no-ip-geo)       NO_IP_GEO="true"; shift ;;
+    --dry-run-power)   DRY_RUN_POWER="true"; shift ;;
+    --step-token)      STEP_TOKEN="$2"; shift 2 ;;
+    --step-ca-url)     STEP_CA_URL="$2"; shift 2 ;;
+    --step-subject)    STEP_SUBJECT="$2"; shift 2 ;;
+    --tls-cert)        TLS_CERT="$2"; shift 2 ;;
+    --tls-key)         TLS_KEY="$2"; shift 2 ;;
+    --tls-ca)          TLS_CA="$2"; shift 2 ;;
+    --enable-wol)      ENABLE_WOL="1"; shift ;;
+    --watchdog)        ENABLE_WATCHDOG="1"; shift ;;
+    --uninstall)       UNINSTALL="1"; shift ;;
+    -h|--help)         usage; exit 0 ;;
+    *)                 err "Unknown option: $1 (use --help)" ;;
   esac
 done
 
@@ -90,9 +104,10 @@ fi
 if [[ "$UNINSTALL" == "1" ]]; then
   log "Uninstalling control-agent..."
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now control-agent 2>/dev/null || true
+    systemctl disable --now control-agent control-cert-renew.timer 2>/dev/null || true
   fi
-  rm -f "$UNIT_FILE" "$INSTALL_BIN" "$ENV_FILE" "$WOL_UDEV_FILE" "$WATCHDOG_SYSCTL_FILE" "$WATCHDOG_SYSTEMD_FILE"
+  rm -f "$UNIT_FILE" "$RENEW_SVC_FILE" "$RENEW_TMR_FILE" "$INSTALL_BIN" "$ENV_FILE" "$WOL_UDEV_FILE" "$WATCHDOG_SYSCTL_FILE" "$WATCHDOG_SYSTEMD_FILE"
+  rm -rf "$CERT_DIR"
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload 2>/dev/null || true
   fi
@@ -101,9 +116,11 @@ if [[ "$UNINSTALL" == "1" ]]; then
 fi
 
 if [[ -z "$SERVER_URL" ]]; then
-  err "Missing --server <URL> (e.g. sudo $0 --server http://192.168.1.10:8080)"
+  err "Missing --server <URL> (e.g. sudo $0 --server https://agent.control.xzr.es)"
 fi
 SERVER_URL="${SERVER_URL%/}"
+DL_BASE="${DOWNLOAD_SERVER:-$SERVER_URL}"
+DL_BASE="${DL_BASE%/}"
 
 RAW_ARCH="$(uname -m)"
 case "$RAW_ARCH" in
@@ -136,8 +153,7 @@ elif [[ -n "$REPO_ROOT" && -x "$REPO_ROOT/target/release/control-agent" ]]; then
   SRC_BIN="$REPO_ROOT/target/release/control-agent"
   log "Using built repo binary: $SRC_BIN"
 else
-  # Try downloading directly from the Control API server
-  DOWNLOAD_URL="${SERVER_URL}/downloads/control-agent-linux-${ARCH}"
+  DOWNLOAD_URL="${DL_BASE}/downloads/control-agent-linux-${ARCH}"
   TMP_BIN="$(mktemp /tmp/control-agent.XXXXXX)"
   log "Downloading control-agent (${ARCH}) from ${DOWNLOAD_URL}..."
   if command -v curl >/dev/null 2>&1 && curl -fsSL "$DOWNLOAD_URL" -o "$TMP_BIN" 2>/dev/null && [[ -s "$TMP_BIN" ]]; then
@@ -147,8 +163,68 @@ else
     (cd "$REPO_ROOT" && cargo build --release --bin control-agent)
     SRC_BIN="$REPO_ROOT/target/release/control-agent"
   else
-    err "Could not download $DOWNLOAD_URL and no local binary found. Build with 'cargo build --release --bin control-agent' or pass --binary <path>."
+    err "Could not download $DOWNLOAD_URL and no local binary found. Pass --binary <path>."
   fi
+fi
+
+# Optional step-ca mTLS client certificate enrollment + auto-renewal timer
+if [[ -n "$STEP_TOKEN" ]]; then
+  command -v step >/dev/null 2>&1 || err "'step' CLI is required for --step-token enrollment. Install step-cli first."
+  HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"
+  SUBJECT="${STEP_SUBJECT:-${HOST_SHORT}.devices.xzr.es}"
+  mkdir -p "$CERT_DIR"
+  chmod 0750 "$CERT_DIR"
+
+  TLS_CA="${CERT_DIR}/root_ca.crt"
+  TLS_CERT="${CERT_DIR}/client.crt"
+  TLS_KEY="${CERT_DIR}/client.key"
+
+  if [[ ! -s "$TLS_CA" ]]; then
+    log "Fetching Homelab Root CA from ${STEP_CA_URL}..."
+    # Trusts the host's installed Homelab Root CA via curl/TLS
+    curl -fsSL "${STEP_CA_URL}/roots.pem" -o "$TLS_CA"
+    chmod 0644 "$TLS_CA"
+  fi
+
+  log "Enrolling mTLS client certificate for ${SUBJECT}..."
+  step ca certificate "$SUBJECT" "$TLS_CERT" "$TLS_KEY" \
+    --ca-url "$STEP_CA_URL" \
+    --root "$TLS_CA" \
+    --token "$STEP_TOKEN" \
+    --force
+  chmod 0640 "$TLS_CERT"
+  chmod 0600 "$TLS_KEY"
+  ok "Enrolled mTLS certificate at ${TLS_CERT}"
+
+  log "Installing systemd auto-renewal timer (every 12h)..."
+  cat > "$RENEW_SVC_FILE" <<EOF
+[Unit]
+Description=Renew control-agent step-ca mTLS client certificate
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/step ca renew --force --expires-in 168h ${TLS_CERT} ${TLS_KEY} --ca-url ${STEP_CA_URL} --root ${TLS_CA} --exec "systemctl try-restart control-agent"
+EOF
+  cat > "$RENEW_TMR_FILE" <<'EOF'
+[Unit]
+Description=Check & renew control-agent mTLS certificate every 12h
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=12h
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+elif [[ -z "$TLS_CERT" && -s "${CERT_DIR}/client.crt" && -s "${CERT_DIR}/client.key" && -s "${CERT_DIR}/root_ca.crt" ]]; then
+  # Preserve existing enrolled step-ca certs across upgrades!
+  TLS_CERT="${CERT_DIR}/client.crt"
+  TLS_KEY="${CERT_DIR}/client.key"
+  TLS_CA="${CERT_DIR}/root_ca.crt"
+  log "Preserving existing step-ca mTLS certificate in ${CERT_DIR}"
 fi
 
 # Stop existing service before replacing binary
@@ -166,12 +242,12 @@ log "Writing environment config to $ENV_FILE"
   echo "CONTROL_SERVER=${SERVER_URL}"
   [[ -n "$DEVICE_ID" ]]       && echo "CONTROL_DEVICE_ID=${DEVICE_ID}"
   [[ -n "$STATIC_LOCATION" ]] && echo "CONTROL_LOCATION=${STATIC_LOCATION}"
-  [[ -n "$ENABLE_HTTP2" ]]  && echo "CONTROL_HTTP2=${ENABLE_HTTP2}"
-  [[ -n "$NO_IP_GEO" ]]     && echo "CONTROL_NO_IP_GEO=${NO_IP_GEO}"
-  [[ -n "$DRY_RUN_POWER" ]] && echo "CONTROL_DRY_RUN_POWER=${DRY_RUN_POWER}"
-  [[ -n "$TLS_CERT" ]]      && echo "CONTROL_TLS_CERT=${TLS_CERT}"
-  [[ -n "$TLS_KEY" ]]       && echo "CONTROL_TLS_KEY=${TLS_KEY}"
-  [[ -n "$TLS_CA" ]]        && echo "CONTROL_TLS_CA=${TLS_CA}"
+  [[ -n "$NO_IP_GEO" ]]       && echo "CONTROL_NO_IP_GEO=${NO_IP_GEO}"
+  [[ -n "$DRY_RUN_POWER" ]]   && echo "CONTROL_DRY_RUN_POWER=${DRY_RUN_POWER}"
+  [[ -n "$TLS_CERT" ]]        && echo "CONTROL_TLS_CERT=${TLS_CERT}"
+  [[ -n "$TLS_KEY" ]]         && echo "CONTROL_TLS_KEY=${TLS_KEY}"
+  [[ -n "$TLS_CA" ]]          && echo "CONTROL_TLS_CA=${TLS_CA}"
+  [[ "$ENABLE_WATCHDOG" == "1" ]] && echo "CONTROL_LOCK_MEMORY=true"
 } > "$ENV_FILE"
 chmod 0640 "$ENV_FILE"
 
@@ -187,10 +263,10 @@ Type=simple
 EnvironmentFile=-/etc/default/control-agent
 ExecStart=/usr/local/bin/control-agent
 Restart=always
-RestartSec=3
+RestartSec=2
 
 # Crash-resilient priority & OOM immunity:
-# Locked in physical RAM (~3-4 MB via mlockall), immune to OOM killer,
+# Locked in physical RAM (<1 MB via mlockall), immune to OOM killer,
 # and scheduled ahead of runaway CPU/IO loads so Force Reboot works even when wedged.
 MemoryMax=24M
 TasksMax=16
@@ -252,19 +328,22 @@ fi
 if command -v systemctl >/dev/null 2>&1; then
   log "Enabling and starting control-agent..."
   systemctl daemon-reload
+  if [[ -f "$RENEW_TMR_FILE" ]]; then
+    systemctl enable --now control-cert-renew.timer
+  fi
   systemctl enable --now control-agent
   sleep 0.5
   if systemctl is-active --quiet control-agent; then
     PID="$(systemctl show -p MainPID --value control-agent 2>/dev/null || true)"
     RSS_KB="$(awk '/VmRSS:/ {print $2}' "/proc/${PID}/status" 2>/dev/null || echo "")"
     if [[ -n "$RSS_KB" ]]; then
-      ok "control-agent is running (PID ${PID}, RSS ~$((RSS_KB / 1024)).$(((RSS_KB % 1024) * 10 / 1024)) MB) -> ${SERVER_URL}"
+      ok "control-agent is running (PID ${PID}, RSS ${RSS_KB} KiB) -> ${SERVER_URL}"
     else
       ok "control-agent is running -> ${SERVER_URL}"
     fi
     echo "    Logs:      journalctl -u control-agent -f"
     echo "    Config:    ${ENV_FILE}"
-    echo "    Uninstall: sudo $0 --uninstall"
+    echo "    Uninstall: curl -fsSL ${DL_BASE}/install.sh | sudo bash -s -- --uninstall"
   else
     echo "warning: service started but is not active yet. Check: journalctl -u control-agent -n 30"
   fi

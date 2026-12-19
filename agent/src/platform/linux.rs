@@ -1,19 +1,17 @@
-use control_shared::{
+use crate::json::{
     AgentFootprint, BatteryInfo, BatteryStatus, ConnectionKind, DeviceKind, LocationInfo,
-    LocationSource, NetworkInfo, PowerAction,
+    LocationSource, NetworkInfo, PowerAction, json_f64,
 };
 use std::ffi::CStr;
 use std::fs;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use std::time::{Duration, Instant};
 
 use super::{WifiAccessPoint, now_unix_secs};
 
-/// Stable machine-derived ID using FNV-1a 64-bit over `/etc/machine-id` (zero extra crypto deps).
 pub fn device_id() -> String {
     let raw = fs::read_to_string("/etc/machine-id")
         .or_else(|_| fs::read_to_string("/var/lib/dbus/machine-id"))
@@ -50,7 +48,6 @@ pub fn os_name() -> String {
 }
 
 pub fn detect_device_kind(has_battery: bool) -> DeviceKind {
-    // Check for Raspberry Pi / ARM SBC first
     if let Ok(model) = fs::read_to_string("/proc/device-tree/model") {
         let lower = model.to_ascii_lowercase();
         if lower.contains("raspberry")
@@ -63,7 +60,6 @@ pub fn detect_device_kind(has_battery: bool) -> DeviceKind {
         }
     }
 
-    // Check SMBIOS chassis_type
     if let Ok(chassis) = fs::read_to_string("/sys/class/dmi/id/chassis_type") {
         if let Ok(code) = chassis.trim().parse::<u16>() {
             return match code {
@@ -130,7 +126,6 @@ pub fn collect_network() -> Option<NetworkInfo> {
     })
 }
 
-/// Find the active default-route interface by parsing `/proc/net/route` (lowest metric).
 fn default_route_interface() -> Option<String> {
     let content = fs::read_to_string("/proc/net/route").ok()?;
     let mut best: Option<(u32, String)> = None;
@@ -148,7 +143,6 @@ fn default_route_interface() -> Option<String> {
         let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
         let metric = metric_str.parse::<u32>().unwrap_or(u32::MAX);
 
-        // Destination 00000000 + RTF_UP (0x1)
         if dest == "00000000" && (flags & 0x1) != 0 {
             if best.as_ref().is_none_or(|(m, _)| metric < *m) {
                 best = Some((metric, iface.to_string()));
@@ -159,7 +153,6 @@ fn default_route_interface() -> Option<String> {
     best.map(|(_, iface)| iface)
 }
 
-/// Query exact IPv4 address, broadcast address, and CIDR subnet via `libc::getifaddrs`.
 fn interface_ipv4_details(target_iface: &str) -> Option<(String, Option<String>, Option<String>)> {
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -214,20 +207,17 @@ fn udp_local_ip() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
     match sock.local_addr().ok()? {
-        std::net::SocketAddr::V4(v4) => Some(*v4.ip()),
+        SocketAddr::V4(v4) => Some(*v4.ip()),
         _ => None,
     }
 }
 
-/// Best-effort Wi-Fi SSID reader using lightweight Linux tools only on Wi-Fi interfaces.
 fn read_wifi_ssid(iface: &str) -> Option<String> {
-    // 1. Try `iw dev <iface> link` (fast, standard nl80211 tool)
     if let Ok(out) = Command::new("iw").args(["dev", iface, "link"]).output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
-                let trimmed = line.trim();
-                if let Some(ssid) = trimmed.strip_prefix("SSID:") {
+                if let Some(ssid) = line.trim().strip_prefix("SSID:") {
                     let s = ssid.trim();
                     if !s.is_empty() {
                         return Some(s.to_string());
@@ -237,7 +227,6 @@ fn read_wifi_ssid(iface: &str) -> Option<String> {
         }
     }
 
-    // 2. Fallback to `iwgetid -r <iface>`
     if let Ok(out) = Command::new("iwgetid").args(["-r", iface]).output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -247,7 +236,6 @@ fn read_wifi_ssid(iface: &str) -> Option<String> {
         }
     }
 
-    // 3. Fallback to `nmcli -t -f ACTIVE,SSID dev wifi`
     if let Ok(out) = Command::new("nmcli")
         .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
         .output()
@@ -268,7 +256,6 @@ fn read_wifi_ssid(iface: &str) -> Option<String> {
     None
 }
 
-/// Direct sysfs battery read — zero allocations outside tiny string reads, ignores peripheral batteries.
 pub fn collect_battery() -> Option<BatteryInfo> {
     let entries = fs::read_dir("/sys/class/power_supply").ok()?;
     for entry in entries.flatten() {
@@ -277,7 +264,6 @@ pub fn collect_battery() -> Option<BatteryInfo> {
         if kind.trim() != "Battery" {
             continue;
         }
-        // Ignore wireless mouse/keyboard/headset batteries reported with scope=Device
         if let Ok(scope) = fs::read_to_string(path.join("scope")) {
             if scope.trim().eq_ignore_ascii_case("Device") {
                 continue;
@@ -300,7 +286,6 @@ pub fn collect_battery() -> Option<BatteryInfo> {
             _ => BatteryStatus::Unknown,
         };
 
-        // Optional instantaneous power draw in Watts
         let power_watts = fs::read_to_string(path.join("power_now"))
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
@@ -329,7 +314,6 @@ pub fn collect_battery() -> Option<BatteryInfo> {
     None
 }
 
-/// Read exact self RSS from `/proc/self/statm`, plus uptime & loadavg.
 pub fn collect_footprint() -> AgentFootprint {
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
     let rss_kib = fs::read_to_string("/proc/self/statm")
@@ -355,78 +339,56 @@ pub fn collect_footprint() -> AgentFootprint {
     }
 }
 
-/// Try hardware GPS (`gpsd` on localhost:2947), then OS location (GeoClue2 `where-am-i` if present).
-pub async fn collect_os_location() -> Option<LocationInfo> {
-    if let Some(gps) = read_gpsd_location().await {
+pub fn collect_os_location() -> Option<LocationInfo> {
+    if let Some(gps) = read_gpsd_location() {
         return Some(gps);
     }
-    read_geoclue_location().await
+    read_geoclue_location()
 }
 
-async fn read_gpsd_location() -> Option<LocationInfo> {
-    let stream = tokio::time::timeout(
-        Duration::from_millis(250),
-        TcpStream::connect("127.0.0.1:2947"),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    let (read_half, mut write_half) = stream.into_split();
-    write_half
+fn read_gpsd_location() -> Option<LocationInfo> {
+    let addr: SocketAddr = "127.0.0.1:2947".parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    stream
         .write_all(b"?WATCH={\"enable\":true,\"json\":true};\n")
-        .await
         .ok()?;
 
-    let mut lines = BufReader::new(read_half).lines();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut reader = BufReader::new(stream);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut line = String::new();
 
-    while tokio::time::Instant::now() < deadline {
-        let Ok(Ok(Some(line))) =
-            tokio::time::timeout(Duration::from_millis(500), lines.next_line()).await
-        else {
+    while Instant::now() < deadline {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
             break;
-        };
+        }
         if !line.contains("\"TPV\"") {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-            if let (Some(lat), Some(lon)) = (val.get("lat").and_then(|v| v.as_f64()), val.get("lon").and_then(|v| v.as_f64())) {
-                let acc = val
-                    .get("epx")
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v as f32);
-                return Some(LocationInfo {
-                    lat,
-                    lng: lon,
-                    accuracy_m: acc,
-                    label: Some("Hardware GPS".to_string()),
-                    source: LocationSource::Gps,
-                    updated_at: now_unix_secs(),
-                });
-            }
+        if let (Some(lat), Some(lng)) = (json_f64(&line, "lat"), json_f64(&line, "lon")) {
+            let acc = json_f64(&line, "epx").map(|v| v as f32);
+            return Some(LocationInfo {
+                lat,
+                lng,
+                accuracy_m: acc,
+                label: Some("Hardware GPS".to_string()),
+                source: LocationSource::Gps,
+                updated_at: now_unix_secs(),
+            });
         }
     }
     None
 }
 
-async fn read_geoclue_location() -> Option<LocationInfo> {
+fn read_geoclue_location() -> Option<LocationInfo> {
     let candidates = [
         "/usr/lib/geoclue-2.0/demos/where-am-i",
         "/usr/libexec/geoclue-2.0/demos/where-am-i",
     ];
     let bin = candidates.iter().find(|p| Path::new(p).exists())?;
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(4),
-        tokio::process::Command::new(bin)
-            .args(["-t", "3"])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
+    let output = Command::new(bin).args(["-t", "3"]).output().ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     let mut lat = None;
     let mut lng = None;
@@ -453,27 +415,23 @@ async fn read_geoclue_location() -> Option<LocationInfo> {
     })
 }
 
-/// Scan nearby Wi-Fi AP BSSIDs + RSSI for street-level Wi-Fi Positioning (BeaconDB / MLS).
-/// Prefers cached scans (zero radio disruption), only triggers an active scan if <2 APs cached.
-pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
-    // 1. Try NetworkManager (`nmcli`), works even without root if NM is running
-    let mut aps = scan_via_nmcli(false).await;
+pub fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
+    let mut aps = scan_via_nmcli(false);
     if aps.len() < 2 {
-        let rescanned = scan_via_nmcli(true).await;
+        let rescanned = scan_via_nmcli(true);
         if rescanned.len() > aps.len() {
             aps = rescanned;
         }
     }
 
-    // 2. Fallback to `iw dev <wlan> scan dump` / `scan` (standard nl80211, works on minimal Linux)
     if aps.len() < 2 {
         if let Some(wlan) = find_wifi_interface() {
-            let dump = scan_via_iw(&wlan, true).await;
+            let dump = scan_via_iw(&wlan, true);
             if dump.len() > aps.len() {
                 aps = dump;
             }
             if aps.len() < 2 {
-                let active = scan_via_iw(&wlan, false).await;
+                let active = scan_via_iw(&wlan, false);
                 if active.len() > aps.len() {
                     aps = active;
                 }
@@ -481,7 +439,6 @@ pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
         }
     }
 
-    // Filter out locally-administered (randomized hotspot) BSSIDs and keep strongest 25
     aps.retain(|ap| !is_locally_administered_mac(&ap.mac_address));
     aps.sort_by(|a, b| b.signal_strength.cmp(&a.signal_strength));
     aps.dedup_by(|a, b| a.mac_address.eq_ignore_ascii_case(&b.mac_address));
@@ -502,19 +459,14 @@ fn find_wifi_interface() -> Option<String> {
     None
 }
 
-async fn scan_via_nmcli(rescan: bool) -> Vec<WifiAccessPoint> {
+fn scan_via_nmcli(rescan: bool) -> Vec<WifiAccessPoint> {
     let args: &[&str] = if rescan {
         &["-t", "-e", "no", "-f", "BSSID,SIGNAL,FREQ", "dev", "wifi", "list", "--rescan", "yes"]
     } else {
         &["-t", "-e", "no", "-f", "BSSID,SIGNAL,FREQ", "dev", "wifi", "list", "--rescan", "no"]
     };
 
-    let Ok(Ok(out)) = tokio::time::timeout(
-        Duration::from_secs(6),
-        tokio::process::Command::new("nmcli").args(args).output(),
-    )
-    .await
-    else {
+    let Ok(out) = Command::new("nmcli").args(args).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -524,7 +476,6 @@ async fn scan_via_nmcli(rescan: bool) -> Vec<WifiAccessPoint> {
     let text = String::from_utf8_lossy(&out.stdout);
     let mut aps = Vec::new();
     for line in text.lines() {
-        // With `-e no`, format is `AA:BB:CC:DD:EE:FF:78:5180 MHz` (6 colons in BSSID)
         let parts: Vec<&str> = line.split(':').collect();
         if parts.len() < 8 {
             continue;
@@ -551,19 +502,14 @@ async fn scan_via_nmcli(rescan: bool) -> Vec<WifiAccessPoint> {
     aps
 }
 
-async fn scan_via_iw(iface: &str, dump_only: bool) -> Vec<WifiAccessPoint> {
-    let args: Vec<&str> = if dump_only {
-        vec!["dev", iface, "scan", "dump"]
+fn scan_via_iw(iface: &str, dump_only: bool) -> Vec<WifiAccessPoint> {
+    let args: &[&str] = if dump_only {
+        &["dev", iface, "scan", "dump"]
     } else {
-        vec!["dev", iface, "scan"]
+        &["dev", iface, "scan"]
     };
 
-    let Ok(Ok(out)) = tokio::time::timeout(
-        Duration::from_secs(7),
-        tokio::process::Command::new("iw").args(&args).output(),
-    )
-    .await
-    else {
+    let Ok(out) = Command::new("iw").args(args).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -628,89 +574,63 @@ fn is_locally_administered_mac(mac: &str) -> bool {
     let Ok(first_byte) = u8::from_str_radix(first_hex, 16) else {
         return true;
     };
-    // Bit 1 = locally administered (randomized phones/hotspots); Bit 0 = multicast
     (first_byte & 0x03) != 0
 }
 
-/// Lock agent pages in physical RAM (`mlockall`) so OOM/swap storms can never page it out.
-/// Best-effort: silently logs and continues if unprivileged without CAP_IPC_LOCK.
 pub fn lock_memory_for_crash_resilience() {
     unsafe {
-        let rc = libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE);
-        if rc == 0 {
+        if libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) == 0 {
             eprintln!("[control-agent] locked process memory in RAM (mlockall)");
         }
     }
 }
 
-/// Schedule power action after a tiny delay so the HTTP stream ACK flushes cleanly first.
 pub fn trigger_power_action(action: PowerAction) -> Result<String, String> {
     match action {
         PowerAction::ForceShutdown | PowerAction::ForceReboot => {
             let is_reboot = matches!(action, PowerAction::ForceReboot);
-            // Spawn an OS thread (no fork/exec, no D-Bus, no systemd!) so it works even if
-            // userspace, disk I/O, or systemd is completely wedged.
             let _ = std::thread::Builder::new()
                 .name("force-power".into())
                 .spawn(move || {
                     std::thread::sleep(Duration::from_millis(250));
                     force_kernel_power(is_reboot);
                 });
-            return Ok(format!(
+            Ok(format!(
                 "scheduled zero-fork kernel {action:?} (SysRq + reboot syscall)"
-            ));
+            ))
         }
-        PowerAction::Wake => return Err("wake action must be sent via WakeOnLan".to_string()),
-        _ => {}
-    }
-
-    let (cmd, args): (&str, &[&str]) = match action {
-        PowerAction::Shutdown => ("systemctl", &["poweroff"]),
-        PowerAction::Reboot => ("systemctl", &["reboot"]),
-        PowerAction::Suspend => ("systemctl", &["suspend"]),
-        PowerAction::Wake | PowerAction::ForceShutdown | PowerAction::ForceReboot => unreachable!(),
-    };
-
-    let cmd_owned = cmd.to_string();
-    let args_owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        let res = tokio::process::Command::new(&cmd_owned)
-            .args(&args_owned)
-            .status()
-            .await;
-        if let Err(e) = res {
-            eprintln!("[control-agent] power command {cmd_owned} failed: {e}");
-            // Fallback to classic shutdown/reboot if systemd isn't PID 1
-            let _ = match action {
-                PowerAction::Shutdown => tokio::process::Command::new("shutdown").args(["-h", "now"]).status().await,
-                PowerAction::Reboot => tokio::process::Command::new("reboot").status().await,
-                _ => Ok(std::process::ExitStatus::default()),
+        PowerAction::Shutdown | PowerAction::Reboot | PowerAction::Suspend => {
+            let (cmd, arg) = match action {
+                PowerAction::Shutdown => ("systemctl", "poweroff"),
+                PowerAction::Reboot => ("systemctl", "reboot"),
+                PowerAction::Suspend => ("systemctl", "suspend"),
+                _ => unreachable!(),
             };
+            let _ = std::thread::Builder::new()
+                .name("power".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(350));
+                    if Command::new(cmd).arg(arg).status().is_err() {
+                        let _ = match action {
+                            PowerAction::Shutdown => Command::new("shutdown").args(["-h", "now"]).status(),
+                            PowerAction::Reboot => Command::new("reboot").status(),
+                            _ => Ok(std::process::ExitStatus::default()),
+                        };
+                    }
+                });
+            Ok(format!("scheduled {action:?} via {cmd}"))
         }
-    });
-
-    Ok(format!("scheduled {action:?} via {cmd}"))
+    }
 }
 
-/// Zero-fork, zero-D-Bus kernel emergency poweroff/reboot:
-/// 1. Attempts Magic SysRq emergency sync ('s') + remount RO ('u') + immediate boot/off ('b'/'o').
-/// 2. Falls back directly to `libc::sync()` + `libc::reboot(2)` syscall if SysRq is unavailable.
 fn force_kernel_power(is_reboot: bool) {
-    // Enable all SysRq functions if running as root
     let _ = fs::write("/proc/sys/kernel/sysrq", b"1\n");
-
-    // Best-effort emergency sync + remount read-only (non-blocking SysRq writes)
     let _ = fs::write("/proc/sysrq-trigger", b"s");
     std::thread::sleep(Duration::from_millis(300));
     let _ = fs::write("/proc/sysrq-trigger", b"u");
     std::thread::sleep(Duration::from_millis(300));
-
-    // Immediate kernel reboot ('b') or poweroff ('o') via SysRq
     let _ = fs::write("/proc/sysrq-trigger", if is_reboot { b"b" } else { b"o" });
 
-    // Direct kernel syscall fallback if /proc/sysrq-trigger didn't execute
     unsafe {
         libc::sync();
         let cmd = if is_reboot {

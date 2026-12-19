@@ -4,6 +4,11 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
+    /// Optional dedicated mTLS listener for agents (e.g. `0.0.0.0:8443`).
+    /// When set, `/api/v1/agent/stream` is served ONLY on this mTLS port, never on `--bind`.
+    pub agent_bind: Option<String>,
+    /// Public agent endpoint URL injected into `/install.sh` (e.g. `https://agent.control.xzr.es`).
+    pub agent_url: Option<String>,
     pub data_dir: PathBuf,
     pub static_dir: Option<PathBuf>,
     /// Directory containing prebuilt `control-agent-linux-<arch>` binaries for `/install.sh`.
@@ -21,6 +26,12 @@ impl Config {
     pub fn from_env_and_args() -> Result<Self, String> {
         let mut cfg = Self {
             bind: env::var("CONTROL_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string()),
+            agent_bind: env::var("CONTROL_AGENT_BIND")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            agent_url: env::var("CONTROL_AGENT_URL")
+                .ok()
+                .filter(|s| !s.is_empty()),
             data_dir: env::var("CONTROL_DATA_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("./data")),
@@ -59,6 +70,12 @@ impl Config {
                 }
                 "-b" | "--bind" => {
                     cfg.bind = next_val(&mut args, "--bind")?;
+                }
+                "--agent-bind" => {
+                    cfg.agent_bind = Some(next_val(&mut args, "--agent-bind")?);
+                }
+                "--agent-url" => {
+                    cfg.agent_url = Some(next_val(&mut args, "--agent-url")?);
                 }
                 "--data-dir" => {
                     cfg.data_dir = PathBuf::from(next_val(&mut args, "--data-dir")?);
@@ -118,7 +135,9 @@ fn print_help() {
            control-api [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           -b, --bind <ADDR>            Listen address [env: CONTROL_BIND, default: 0.0.0.0:8080]\n\
+           -b, --bind <ADDR>            UI/REST listen address [env: CONTROL_BIND, default: 0.0.0.0:8080]\n\
+               --agent-bind <ADDR>      Dedicated mTLS listener for agents only [env: CONTROL_AGENT_BIND]\n\
+               --agent-url <URL>        Public agent mTLS URL injected into /install.sh [env: CONTROL_AGENT_URL]\n\
                --data-dir <DIR>         Directory for persisted devices.json [default: ./data]\n\
                --static-dir <DIR>       Directory containing built Web UI (optional)\n\
                --demo                   Seed sample demo devices if store is empty [env: CONTROL_DEMO]\n\

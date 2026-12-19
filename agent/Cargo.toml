@@ -8,20 +8,9 @@ name = "control-agent"
 path = "src/main.rs"
 
 [dependencies]
-control-shared = { path = "../shared" }
-serde.workspace = true
-serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "signal", "macros", "sync", "process"] }
-hyper = { workspace = true, features = ["client", "http1", "http2"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-http.workspace = true
-http-body-util.workspace = true
-bytes.workspace = true
-futures-util = { workspace = true, features = ["alloc"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# Zero async runtime, zero hyper, zero serde: pure std + libc::poll + sync rustls!
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
-rustls-native-certs = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

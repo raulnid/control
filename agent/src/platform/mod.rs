@@ -1,4 +1,4 @@
-use control_shared::{
+use crate::json::{
     AgentFootprint, BatteryInfo, DeviceKind, LocationInfo, NetworkInfo, PowerAction,
     build_wol_packet, parse_mac,
 };
@@ -14,6 +14,13 @@ mod fallback;
 use linux as imp;
 #[cfg(not(target_os = "linux"))]
 use fallback as imp;
+
+#[derive(Debug, Clone)]
+pub struct WifiAccessPoint {
+    pub mac_address: String,
+    pub signal_strength: Option<i32>,
+    pub frequency: Option<u32>,
+}
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -50,19 +57,12 @@ pub fn collect_footprint() -> AgentFootprint {
     imp::collect_footprint()
 }
 
-#[derive(Debug, Clone)]
-pub struct WifiAccessPoint {
-    pub mac_address: String,
-    pub signal_strength: Option<i32>,
-    pub frequency: Option<u32>,
+pub fn collect_os_location() -> Option<LocationInfo> {
+    imp::collect_os_location()
 }
 
-pub async fn collect_os_location() -> Option<LocationInfo> {
-    imp::collect_os_location().await
-}
-
-pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
-    imp::scan_wifi_aps().await
+pub fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
+    imp::scan_wifi_aps()
 }
 
 pub fn lock_memory_for_crash_resilience() {
@@ -76,7 +76,6 @@ pub fn trigger_power_action(action: PowerAction, dry_run: bool) -> Result<String
     imp::trigger_power_action(action)
 }
 
-/// Emit a 102-byte Wake-on-LAN UDP magic packet on the local broadcast network.
 pub fn send_wol(mac_str: &str, broadcast_ip: Option<&str>) -> Result<String, String> {
     let mac = parse_mac(mac_str).map_err(|e| e.to_string())?;
     let packet = build_wol_packet(mac);

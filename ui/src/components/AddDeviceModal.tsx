@@ -11,8 +11,8 @@ export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
   const origin =
     typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
 
-  const oneLineInstall = `curl -fsSL ${origin}/install.sh | sudo bash`;
-  const oneLineWithWol = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --enable-wol`;
+  const tokenCmd = `step ca token <hostname>.devices.xzr.es --provisioner admin`;
+  const oneLineMtls = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --step-token <TOKEN> --enable-wol --watchdog`;
   const uninstallCmd = `curl -fsSL ${origin}/install.sh | sudo bash -s -- --uninstall`;
 
   function copy(key: string, text: string) {
@@ -44,10 +44,10 @@ export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
             </div>
             <div>
               <h2 className="text-[14px] font-semibold text-[#1F1F1D] dark:text-[#EFEFED]">
-                Install on a Linux Device
+                Enroll a Linux Device (step-ca mTLS)
               </h2>
               <p className="text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
-                Downloads the 2 MB Rust binary, sets up systemd, and connects live
+                Sub-MB static Rust agent · RAM-locked · auto-renewing mTLS cert
               </p>
             </div>
           </div>
@@ -63,44 +63,44 @@ export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[12px]">
               <span className="font-medium text-[#37352F] dark:text-[#E2E2DF]">
-                One-line installer (recommended)
+                1. Generate a one-time token (on your admin machine)
               </span>
               <button
-                onClick={() => copy("one", oneLineInstall)}
+                onClick={() => copy("tok", tokenCmd)}
                 className="flex items-center gap-1 text-[11px] text-[#787774] hover:text-[#1F1F1D] dark:hover:text-white cursor-pointer"
               >
-                {copied === "one" ? (
+                {copied === "tok" ? (
                   <Check className="w-3 h-3 text-emerald-500" />
                 ) : (
                   <Copy className="w-3 h-3" />
                 )}
-                <span>{copied === "one" ? "Copied" : "Copy"}</span>
+                <span>{copied === "tok" ? "Copied" : "Copy"}</span>
               </button>
             </div>
             <pre className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#191918] border border-[#ECECE8] dark:border-[#2E2E2C] text-[12px] font-mono text-[#1F1F1D] dark:text-[#E5E5E2] overflow-x-auto">
-              {oneLineInstall}
+              {tokenCmd}
             </pre>
           </div>
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[12px]">
               <span className="font-medium text-[#37352F] dark:text-[#E2E2DF]">
-                With Wake-on-LAN auto-enabled (desktops)
+                2. Install & enroll on the target Linux device
               </span>
               <button
-                onClick={() => copy("wol", oneLineWithWol)}
+                onClick={() => copy("mtls", oneLineMtls)}
                 className="flex items-center gap-1 text-[11px] text-[#787774] hover:text-[#1F1F1D] dark:hover:text-white cursor-pointer"
               >
-                {copied === "wol" ? (
+                {copied === "mtls" ? (
                   <Check className="w-3 h-3 text-emerald-500" />
                 ) : (
                   <Copy className="w-3 h-3" />
                 )}
-                <span>{copied === "wol" ? "Copied" : "Copy"}</span>
+                <span>{copied === "mtls" ? "Copied" : "Copy"}</span>
               </button>
             </div>
             <pre className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#191918] border border-[#ECECE8] dark:border-[#2E2E2C] text-[11.5px] font-mono text-[#1F1F1D] dark:text-[#E5E5E2] overflow-x-auto">
-              {oneLineWithWol}
+              {oneLineMtls}
             </pre>
           </div>
 
@@ -127,10 +127,10 @@ export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
           </div>
 
           <p className="text-[11.5px] text-[#787774] dark:text-[#9B9A97] leading-relaxed">
-            Installs <span className="font-mono">/usr/local/bin/control-agent</span>,{" "}
-            <span className="font-mono">/etc/default/control-agent</span>, and a
-            hardened <span className="font-mono">systemd</span> unit capped at
-            16 MB RAM / 5% CPU.
+            Installs <span className="font-mono">/usr/local/bin/control-agent</span>,
+            enrolls a <span className="font-mono">step-ca</span> client certificate in{" "}
+            <span className="font-mono">/etc/control/</span>, and configures a 12h
+            auto-renewal timer + RAM-locked, OOM-immune systemd unit.
           </p>
         </div>
       </motion.div>

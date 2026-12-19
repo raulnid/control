@@ -32,6 +32,8 @@ pub struct Config {
     pub tls_ca: Option<PathBuf>,
     /// Optional dry-run mode for power commands (logs action without shutting down host).
     pub dry_run_power: bool,
+    /// Lock process memory in RAM (`mlockall`) to survive OOM/swap storms.
+    pub lock_memory: bool,
 }
 
 impl Config {
@@ -59,6 +61,7 @@ impl Config {
             tls_key: env::var("CONTROL_TLS_KEY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
             tls_ca: env::var("CONTROL_TLS_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
             dry_run_power: env_bool("CONTROL_DRY_RUN_POWER"),
+            lock_memory: env_bool("CONTROL_LOCK_MEMORY"),
         };
 
         let mut args = env::args().skip(1);
@@ -102,6 +105,7 @@ impl Config {
                 "--tls-key" => cfg.tls_key = Some(PathBuf::from(next_val(&mut args, "--tls-key")?)),
                 "--tls-ca" => cfg.tls_ca = Some(PathBuf::from(next_val(&mut args, "--tls-ca")?)),
                 "--dry-run-power" => cfg.dry_run_power = true,
+                "--lock-memory" => cfg.lock_memory = true,
                 other => return Err(format!("unknown argument: {other} (use --help)")),
             }
         }
@@ -182,6 +186,7 @@ fn print_help() {
                --tls-key <PATH>         Client mTLS key PEM (step-ca) [env: CONTROL_TLS_KEY]\n\
                --tls-ca <PATH>          Custom CA cert PEM (step-ca) [env: CONTROL_TLS_CA]\n\
                --dry-run-power          Log shutdown/reboot/suspend instead of executing [env: CONTROL_DRY_RUN_POWER]\n\
+               --lock-memory            Pin agent pages in RAM via mlockall (anti-swap) [env: CONTROL_LOCK_MEMORY]\n\
            -h, --help                   Show this help",
         env!("CARGO_PKG_VERSION")
     );

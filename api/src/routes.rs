@@ -38,8 +38,11 @@ pub async fn install_script(
         .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1:8080");
 
-    let server_url = format!("{proto}://{host}");
-    let rendered = INSTALL_AGENT_SCRIPT.replacen("__CONTROL_DEFAULT_SERVER__", &server_url, 1);
+    let ui_url = format!("{proto}://{host}");
+    let agent_url = state.agent_url.as_deref().unwrap_or(&ui_url);
+    let rendered = INSTALL_AGENT_SCRIPT
+        .replacen("__CONTROL_DEFAULT_SERVER__", agent_url, 1)
+        .replacen("__CONTROL_DOWNLOAD_SERVER__", &ui_url, 1);
 
     let mut resp = (StatusCode::OK, rendered).into_response();
     resp.headers_mut().insert(

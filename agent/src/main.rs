@@ -1,17 +1,35 @@
 mod config;
+mod json;
 mod location;
 mod platform;
 mod stream;
 mod tls;
 
 use config::Config;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use stream::AgentState;
-use tokio::sync::watch;
 
-// Single-threaded Tokio runtime: eliminates multi-thread stack/scheduler overhead (~1.5-4 MB RSS).
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+fn main() {
+    #[cfg(unix)]
+    install_signal_handlers();
+
     let cfg = match Config::from_env_and_args() {
         Ok(c) => c,
         Err(e) => {
@@ -20,10 +38,18 @@ async fn main() {
         }
     };
 
-    // Lock our tiny ~3-4 MB footprint in RAM so OOM/swap storms cannot page out the agent.
-    platform::lock_memory_for_crash_resilience();
+    if cfg.lock_memory {
+        platform::lock_memory_for_crash_resilience();
+    }
 
-    let mut state = AgentState::init(&cfg);
+    let mut state = match AgentState::init(&cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[control-agent] init error: {e}");
+            std::process::exit(2);
+        }
+    };
+
     eprintln!(
         "[control-agent] starting v{} device_id={} host={} kind={:?} server={}",
         env!("CARGO_PKG_VERSION"),
@@ -33,24 +59,13 @@ async fn main() {
         cfg.server_url
     );
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    });
-
     let mut backoff_secs: u64 = 1;
 
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-
-        let started = std::time::Instant::now();
-        match stream::run_session(&cfg, &mut state, &mut shutdown_rx).await {
+    while !SHUTDOWN.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        match stream::run_session(&cfg, &mut state, &SHUTDOWN) {
             Ok(()) => break,
             Err(err) => {
-                // Reset backoff if we stayed connected for >30s
                 if started.elapsed() > Duration::from_secs(30) {
                     backoff_secs = 1;
                 }
@@ -58,40 +73,12 @@ async fn main() {
             }
         }
 
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-            }
+        // Interruptible backoff sleep (checks SIGTERM every 200ms)
+        let wake_at = Instant::now() + Duration::from_secs(backoff_secs);
+        while Instant::now() < wake_at && !SHUTDOWN.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
         }
 
         backoff_secs = (backoff_secs * 2).min(30);
-    }
-}
-
-async fn wait_for_shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
     }
 }

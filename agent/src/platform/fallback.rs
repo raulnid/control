@@ -1,6 +1,5 @@
-//! Cross-platform fallback stub (ready for future macOS CoreLocation / Windows WinRT adapters).
-
-use control_shared::{
+use super::WifiAccessPoint;
+use crate::json::{
     AgentFootprint, BatteryInfo, DeviceKind, LocationInfo, NetworkInfo, PowerAction,
 };
 
@@ -42,13 +41,11 @@ pub fn collect_footprint() -> AgentFootprint {
     }
 }
 
-use super::WifiAccessPoint;
-
-pub async fn collect_os_location() -> Option<LocationInfo> {
+pub fn collect_os_location() -> Option<LocationInfo> {
     None
 }
 
-pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
+pub fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
     Vec::new()
 }
 

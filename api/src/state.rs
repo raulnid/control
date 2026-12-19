@@ -29,6 +29,7 @@ pub struct AppState {
     pub started_at: Instant,
     store_path: PathBuf,
     pub binaries_dir: Option<PathBuf>,
+    pub agent_url: Option<String>,
     pub tls_enabled: bool,
     devices: RwLock<HashMap<String, DeviceRecord>>,
     connections: RwLock<HashMap<String, AgentConn>>,
@@ -40,6 +41,7 @@ impl AppState {
     pub fn new(
         data_dir: PathBuf,
         binaries_dir: Option<PathBuf>,
+        agent_url: Option<String>,
         tls_enabled: bool,
         seed_demo: bool,
     ) -> Arc<Self> {
@@ -72,6 +74,7 @@ impl AppState {
             started_at: Instant::now(),
             store_path,
             binaries_dir,
+            agent_url,
             tls_enabled,
             devices: RwLock::new(loaded),
             connections: RwLock::new(HashMap::new()),
