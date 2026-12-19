@@ -17,6 +17,7 @@ export interface NetworkInfo {
   mac_address?: string;
   broadcast_ip?: string;
   subnet_prefix?: string;
+  vpn_ip?: string;
 }
 
 export type BatteryStatus =
@@ -52,6 +53,12 @@ export interface AgentFootprint {
   rss_kib: number;
   uptime_secs: number;
   load_avg_1m?: number;
+  cpu_percent?: number;
+  temp_celsius?: number;
+  mem_used_mib?: number;
+  mem_total_mib?: number;
+  disk_used_gib?: number;
+  disk_total_gib?: number;
 }
 
 export interface DeviceRecord {
@@ -62,6 +69,10 @@ export interface DeviceRecord {
   os: string;
   arch: string;
   agent_version: string;
+  binary_sha256?: string;
+  update_available?: boolean;
+  kernel?: string;
+  model?: string;
   online: boolean;
   last_seen: number;
   network?: NetworkInfo;

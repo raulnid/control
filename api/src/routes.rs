@@ -248,6 +248,53 @@ pub async fn power_command(
     }
 }
 
+/// Serve the latest agent binary by architecture for mTLS self-updates (`GET /api/v1/agent/binary/{arch}`).
+pub async fn download_agent_by_arch(
+    State(state): State<Arc<AppState>>,
+    Path(arch): Path<String>,
+) -> Response {
+    let Some((path, sha256)) = state.agent_binaries.get(&arch) else {
+        return (StatusCode::NOT_FOUND, "binary for arch not found").into_response();
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(val) = HeaderValue::from_str(sha256) {
+                resp.headers_mut()
+                    .insert(header::HeaderName::from_static("x-binary-sha256"), val);
+            }
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "binary unavailable").into_response(),
+    }
+}
+
+pub async fn trigger_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.dispatch_manual_update(&id).await {
+        Ok((command_id, message)) => (
+            StatusCode::ACCEPTED,
+            Json(CommandResponse {
+                ok: true,
+                command_id,
+                message,
+            }),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn locate_device(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,

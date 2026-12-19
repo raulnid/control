@@ -9,9 +9,14 @@ const LIGHT_STYLE =
 const DARK_STYLE =
   "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
 
+const ACCURACY_SOURCE = "selected-accuracy-halo";
+const ACCURACY_FILL = "selected-accuracy-fill";
+const ACCURACY_STROKE = "selected-accuracy-stroke";
+
 interface MapCanvasProps {
   devices: DeviceRecord[];
   selectedId: string | null;
+  sidebarOpen: boolean;
   dark: boolean;
   pinningDevice: DeviceRecord | null;
   onSelectDevice: (id: string) => void;
@@ -22,6 +27,7 @@ interface MapCanvasProps {
 export function MapCanvas({
   devices,
   selectedId,
+  sidebarOpen,
   dark,
   pinningDevice,
   onSelectDevice,
@@ -34,15 +40,71 @@ export function MapCanvas({
   const hasFittedInitial = useRef(false);
   const prevDark = useRef(dark);
 
-  // Refs for latest callbacks inside MapLibre event handlers
   const pinningRef = useRef(pinningDevice);
   pinningRef.current = pinningDevice;
   const onPinPickedRef = useRef(onPinPicked);
   onPinPickedRef.current = onPinPicked;
   const onSelectRef = useRef(onSelectDevice);
   onSelectRef.current = onSelectDevice;
+  const devicesRef = useRef(devices);
+  devicesRef.current = devices;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
 
-  // Initialize MapLibre instance once
+  const syncAccuracyHalo = (map: maplibregl.Map) => {
+    if (!map.isStyleLoaded()) return;
+
+    const dev = devicesRef.current.find((d) => d.id === selectedIdRef.current);
+    const loc = dev ? effectiveLocation(dev) : undefined;
+
+    const emptyFc: GeoJSON.FeatureCollection = {
+      type: "FeatureCollection",
+      features: [],
+    };
+
+    const data: GeoJSON.FeatureCollection =
+      loc && loc.accuracy_m && loc.accuracy_m > 10 && loc.source !== "manual"
+        ? {
+            type: "FeatureCollection",
+            features: [createGeoCircle(loc.lng, loc.lat, loc.accuracy_m)],
+          }
+        : emptyFc;
+
+    const existing = map.getSource(ACCURACY_SOURCE) as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (existing) {
+      existing.setData(data);
+    } else {
+      map.addSource(ACCURACY_SOURCE, { type: "geojson", data });
+      map.addLayer({
+        id: ACCURACY_FILL,
+        type: "fill",
+        source: ACCURACY_SOURCE,
+        paint: {
+          "fill-color": dev?.online ? "#34C759" : "#007AFF",
+          "fill-opacity": 0.1,
+        },
+      });
+      map.addLayer({
+        id: ACCURACY_STROKE,
+        type: "line",
+        source: ACCURACY_SOURCE,
+        paint: {
+          "line-color": dev?.online ? "#34C759" : "#007AFF",
+          "line-opacity": 0.35,
+          "line-width": 1.25,
+        },
+      });
+    }
+
+    if (map.getLayer(ACCURACY_FILL)) {
+      const color = dev?.online ? "#34C759" : "#0A84FF";
+      map.setPaintProperty(ACCURACY_FILL, "fill-color", color);
+      map.setPaintProperty(ACCURACY_STROKE, "line-color", color);
+    }
+  };
+
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
@@ -59,6 +121,10 @@ export function MapCanvas({
       new maplibregl.NavigationControl({ showCompass: false }),
       "bottom-right"
     );
+
+    map.on("style.load", () => {
+      syncAccuracyHalo(map);
+    });
 
     map.on("click", (e) => {
       if (pinningRef.current) {
@@ -82,7 +148,6 @@ export function MapCanvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Switch light/dark cartography smoothly
   useEffect(() => {
     const map = mapRef.current;
     if (!map || prevDark.current === dark) return;
@@ -90,14 +155,12 @@ export function MapCanvas({
     map.setStyle(dark ? DARK_STYLE : LIGHT_STYLE);
   }, [dark]);
 
-  // Crosshair cursor during Pin-on-Map mode
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     map.getCanvas().style.cursor = pinningDevice ? "crosshair" : "";
   }, [pinningDevice]);
 
-  // Sync device markers
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -125,7 +188,6 @@ export function MapCanvas({
       }
     }
 
-    // Remove markers for deleted or unlocated devices
     for (const [id, marker] of markersRef.current.entries()) {
       if (!activeIds.has(id)) {
         marker.remove();
@@ -133,7 +195,8 @@ export function MapCanvas({
       }
     }
 
-    // Smooth initial fit to show all devices on first load
+    syncAccuracyHalo(map);
+
     if (!hasFittedInitial.current && activeIds.size > 0) {
       hasFittedInitial.current = true;
       const coords = devices
@@ -143,23 +206,25 @@ export function MapCanvas({
       if (coords.length === 1) {
         map.flyTo({
           center: [coords[0].lng, coords[0].lat],
-          zoom: 13.2,
-          duration: 1100,
+          zoom: 13.4,
+          duration: 1200,
+          curve: 1.42,
+          padding: getOpticalPadding(sidebarOpen, Boolean(selectedId)),
           essential: true,
         });
       } else if (coords.length > 1) {
         const bounds = new maplibregl.LngLatBounds();
         for (const c of coords) bounds.extend([c.lng, c.lat]);
         map.fitBounds(bounds, {
-          padding: { top: 96, bottom: 96, left: 370, right: 96 },
+          padding: { top: 96, bottom: 96, left: sidebarOpen ? 372 : 96, right: 96 },
           maxZoom: 14.5,
-          duration: 1100,
+          duration: 1200,
         });
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [devices, selectedId]);
 
-  // Smooth flyTo whenever selectedId or focusTrigger changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !selectedId) return;
@@ -170,20 +235,56 @@ export function MapCanvas({
     map.flyTo({
       center: [loc.lng, loc.lat],
       zoom: Math.max(map.getZoom(), 14.2),
-      duration: 950,
-      curve: 1.35,
+      duration: 1050,
+      curve: 1.42,
+      padding: getOpticalPadding(sidebarOpen, true),
       essential: true,
     });
-    // Only fly when user selects a device or triggers focus explicitly
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, focusTrigger]);
 
   return (
     <div
       ref={containerRef}
-      className="fixed inset-0 w-full h-full bg-[#F2F1EE] dark:bg-[#161616]"
+      className="fixed inset-0 w-full h-full bg-[#F2F2F7] dark:bg-[#111113]"
     />
   );
+}
+
+function getOpticalPadding(sidebarOpen: boolean, inspectorOpen: boolean) {
+  const isWide = typeof window !== "undefined" && window.innerWidth >= 1024;
+  if (!isWide) return { top: 48, bottom: 48, left: 24, right: 24 };
+  return {
+    top: 56,
+    bottom: 56,
+    left: sidebarOpen ? 356 : 56,
+    right: inspectorOpen ? 380 : 56,
+  };
+}
+
+function createGeoCircle(
+  lng: number,
+  lat: number,
+  radiusMeters: number,
+  steps = 64
+): GeoJSON.Feature<GeoJSON.Polygon> {
+  const km = Math.min(radiusMeters, 8000) / 1000;
+  const coords: [number, number][] = [];
+  const distanceX = km / (111.32 * Math.cos((lat * Math.PI) / 180));
+  const distanceY = km / 110.574;
+
+  for (let i = 0; i <= steps; i++) {
+    const theta = (i / steps) * (2 * Math.PI);
+    coords.push([lng + distanceX * Math.cos(theta), lat + distanceY * Math.sin(theta)]);
+  }
+  return {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [coords],
+    },
+  };
 }
 
 function createPinElement(
@@ -210,39 +311,35 @@ function updatePinElement(
   root.style.zIndex = isSelected ? "30" : device.online ? "20" : "10";
 
   const ringHtml = device.online
-    ? `<span class="pin-pulse absolute inset-0 rounded-2xl bg-emerald-500/35 pointer-events-none"></span>`
+    ? `<span class="pin-pulse absolute inset-0 rounded-[15px] bg-[#34C759]/35 pointer-events-none"></span>`
     : "";
 
   const dotColor = device.online
-    ? "bg-emerald-500 ring-2 ring-white dark:ring-[#202020]"
-    : "bg-stone-400 dark:bg-stone-600 ring-2 ring-white dark:ring-[#202020]";
+    ? "bg-[#34C759] ring-2 ring-white dark:ring-[#1C1C1E]"
+    : "bg-[#AEAEB2] dark:bg-[#636366] ring-2 ring-white dark:ring-[#1C1C1E]";
 
   const cardClasses = isSelected
-    ? "scale-110 bg-[#1F1F1D] text-white dark:bg-[#F5F5F3] dark:text-[#191919] ring-4 ring-stone-900/15 dark:ring-white/15 shadow-xl"
+    ? "scale-[1.12] bg-[#1C1C1E] text-white dark:bg-[#F2F2F7] dark:text-[#1C1C1E] ring-[5px] ring-black/10 dark:ring-white/15 shadow-[0_14px_30px_-6px_rgba(0,0,0,0.35)]"
     : device.online
-      ? "bg-white/95 dark:bg-[#232321]/95 text-[#1F1F1D] dark:text-[#EFEFED] border border-[#E2E1DC] dark:border-[#363633] shadow-lg group-hover:scale-105"
-      : "bg-white/85 dark:bg-[#232321]/80 text-[#787774] dark:text-[#8E8D89] border border-[#E6E5E0] dark:border-[#30302E] shadow-md group-hover:scale-105";
+      ? "bg-white/92 dark:bg-[#2C2C2E]/92 text-[#1C1C1E] dark:text-[#F5F5F7] border border-black/[0.08] dark:border-white/[0.12] shadow-[0_8px_22px_-4px_rgba(0,0,0,0.16)] group-hover:scale-[1.07]"
+      : "bg-white/82 dark:bg-[#2C2C2E]/78 text-[#8E8E93] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_6px_16px_-4px_rgba(0,0,0,0.12)] group-hover:scale-[1.06]";
 
   const batHtml =
     device.battery !== undefined
-      ? `<span class="ml-1 text-[10px] font-mono opacity-75">${device.battery.percent}%</span>`
+      ? `<span class="ml-1.5 text-[10px] font-mono opacity-65">${device.battery.percent}%</span>`
       : "";
-
-  const labelClasses = isSelected
-    ? "opacity-100 translate-y-0"
-    : "opacity-90 group-hover:opacity-100 translate-y-0";
 
   const safeName = escapeHtml(device.name);
 
   root.innerHTML = `
     <div class="relative flex items-center justify-center w-11 h-11">
       ${ringHtml}
-      <div class="relative flex items-center justify-center w-10 h-10 rounded-2xl transition-all duration-200 ease-out backdrop-blur-md ${cardClasses}">
+      <div class="pin-card relative flex items-center justify-center w-[42px] h-[42px] rounded-[15px] backdrop-blur-xl ${cardClasses}">
         ${deviceKindSvg(device.kind)}
         <span class="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ${dotColor}"></span>
       </div>
     </div>
-    <div class="mt-1 px-2 py-0.5 rounded-full text-[11px] font-medium tracking-[-0.01em] whitespace-nowrap transition-all duration-200 backdrop-blur-md bg-white/92 dark:bg-[#202020]/92 text-[#1F1F1D] dark:text-[#EFEFED] border border-[#E6E5E0] dark:border-[#323230] shadow-sm flex items-center ${labelClasses}">
+    <div class="mt-1.5 px-2.5 py-[3px] rounded-full text-[11px] font-medium tracking-[-0.01em] whitespace-nowrap transition-all duration-200 backdrop-blur-xl bg-white/88 dark:bg-[#1C1C1E]/88 text-[#1C1C1E] dark:text-[#F5F5F7] border border-black/[0.07] dark:border-white/[0.1] shadow-[0_4px_12px_rgba(0,0,0,0.08)] flex items-center">
       <span>${safeName}</span>${batHtml}
     </div>
   `;

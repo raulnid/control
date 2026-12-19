@@ -67,7 +67,9 @@ async fn main() {
             patch(routes::patch_device).delete(routes::delete_device),
         )
         .route("/api/v1/devices/{id}/power", post(routes::power_command))
-        .route("/api/v1/devices/{id}/locate", post(routes::locate_device));
+        .route("/api/v1/devices/{id}/locate", post(routes::locate_device))
+        .route("/api/v1/devices/{id}/update", post(routes::trigger_update))
+        .route("/api/v1/agent/binary/{arch}", get(routes::download_agent_by_arch));
 
     // In single-port mode, agent stream lives on the same router;
     // in split mode (--agent-bind), agent stream is ONLY exposed on the dedicated mTLS listener!
@@ -105,6 +107,7 @@ async fn main() {
         let agent_app = Router::new()
             .route("/api/v1/health", get(routes::health))
             .route("/api/v1/agent/stream", post(agent_stream::handle_agent_stream))
+            .route("/api/v1/agent/binary/{arch}", get(routes::download_agent_by_arch))
             .with_state(state);
 
         let acceptor = tls_acceptor.unwrap();

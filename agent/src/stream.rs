@@ -9,6 +9,7 @@ use crate::json::{
 use crate::location::{self, parse_simple_url};
 use crate::platform;
 use crate::tls;
+use crate::updater;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use std::io::{self, Read, Write};
@@ -22,6 +23,9 @@ pub struct AgentState {
     pub device_id: String,
     pub hostname: String,
     pub os: String,
+    pub kernel: Option<String>,
+    pub model: Option<String>,
+    pub binary_sha256: Option<String>,
     pub default_kind: DeviceKind,
     pub cached_location: Option<LocationInfo>,
     pub last_location_fetch: Option<Instant>,
@@ -35,6 +39,9 @@ impl AgentState {
         let device_id = cfg.device_id.clone().unwrap_or_else(platform::device_id);
         let hostname = platform::hostname();
         let os = platform::os_name();
+        let kernel = platform::kernel_release();
+        let model = platform::hardware_model();
+        let binary_sha256 = updater::current_exe_sha256();
         let default_kind = platform::detect_device_kind(battery.is_some());
 
         let tls_config = if cfg.server_url.starts_with("https://") {
@@ -47,6 +54,9 @@ impl AgentState {
             device_id,
             hostname,
             os,
+            kernel,
+            model,
+            binary_sha256,
             default_kind,
             cached_location: None,
             last_location_fetch: None,
@@ -88,6 +98,9 @@ impl AgentState {
             os: self.os.clone(),
             arch: std::env::consts::ARCH,
             agent_version: env!("CARGO_PKG_VERSION"),
+            binary_sha256: self.binary_sha256.clone(),
+            kernel: self.kernel.clone(),
+            model: self.model.clone(),
             default_kind: self.default_kind,
             network,
             battery,
@@ -458,7 +471,7 @@ pub fn run_session(
                 continue;
             }
             if let Some(frame) = parse_server_frame(&line) {
-                handle_server_frame(frame, cfg, state, &mut transport, &mut last_sent_sig)?;
+                handle_server_frame(frame, cfg, state, &mut transport, &mut last_sent_sig, shutdown)?;
                 last_tx_at = Instant::now();
             }
         }
@@ -522,6 +535,7 @@ fn handle_server_frame(
     state: &mut AgentState,
     transport: &mut Transport,
     last_sent_sig: &mut String,
+    shutdown: &AtomicBool,
 ) -> Result<(), String> {
     match frame {
         ServerFrame::Ack => {}
@@ -562,6 +576,37 @@ fn handle_server_frame(
             };
             let res = encode_command_result(&command_id, ok, &msg);
             write_http_chunk(transport, &res)?;
+        }
+        ServerFrame::SelfUpdate {
+            command_id,
+            path,
+            sha256,
+        } => {
+            if cfg.disable_auto_update {
+                let res = encode_command_result(&command_id, false, "auto-update disabled by flag");
+                write_http_chunk(transport, &res)?;
+                return Ok(());
+            }
+            if state.binary_sha256.as_deref() == Some(sha256.as_str()) {
+                let res = encode_command_result(&command_id, true, "already up to date");
+                write_http_chunk(transport, &res)?;
+                return Ok(());
+            }
+            eprintln!("[control-agent] starting mTLS self-update from {path} (sha256={}..)", &sha256[..sha256.len().min(8)]);
+            match updater::perform_self_update(&cfg.server_url, &path, &sha256, state.tls_config.clone()) {
+                Ok(msg) => {
+                    eprintln!("[control-agent] self-update succeeded: {msg}");
+                    let res = encode_command_result(&command_id, true, &msg);
+                    write_http_chunk(transport, &res)?;
+                    // Exit cleanly so systemd (Restart=always, RestartSec=2) launches the new binary!
+                    shutdown.store(true, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    eprintln!("[control-agent] self-update failed: {err}");
+                    let res = encode_command_result(&command_id, false, &err);
+                    write_http_chunk(transport, &res)?;
+                }
+            }
         }
     }
     Ok(())
@@ -606,5 +651,12 @@ fn snapshot_key(p: &TelemetryPayload) -> String {
         .as_ref()
         .map(|l| format!("{:.4},{:.4},{}", l.lat, l.lng, l.source.as_str()))
         .unwrap_or_default();
-    format!("{net}#{bat}#{loc}")
+    let res = format!(
+        "{}|{}|{}|{}",
+        p.footprint.cpu_percent.map(|c| (c / 5.0).round() as i32).unwrap_or(-1),
+        p.footprint.temp_celsius.map(|t| (t / 2.0).round() as i32).unwrap_or(-1),
+        p.footprint.mem_used_mib.map(|m| m / 128).unwrap_or(0),
+        p.footprint.disk_used_gib.map(|d| d.round() as i32).unwrap_or(-1),
+    );
+    format!("{net}#{bat}#{loc}#{res}")
 }

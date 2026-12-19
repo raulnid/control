@@ -51,6 +51,7 @@ pub struct NetworkInfo {
     pub mac_address: Option<String>,
     pub broadcast_ip: Option<String>,
     pub subnet_prefix: Option<String>,
+    pub vpn_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +118,12 @@ pub struct AgentFootprint {
     pub rss_kib: u64,
     pub uptime_secs: u64,
     pub load_avg_1m: Option<f32>,
+    pub cpu_percent: Option<f32>,
+    pub temp_celsius: Option<f32>,
+    pub mem_used_mib: Option<u64>,
+    pub mem_total_mib: Option<u64>,
+    pub disk_used_gib: Option<f32>,
+    pub disk_total_gib: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +133,9 @@ pub struct TelemetryPayload {
     pub os: String,
     pub arch: &'static str,
     pub agent_version: &'static str,
+    pub binary_sha256: Option<String>,
+    pub kernel: Option<String>,
+    pub model: Option<String>,
     pub default_kind: DeviceKind,
     pub network: Option<NetworkInfo>,
     pub battery: Option<BatteryInfo>,
@@ -159,6 +169,11 @@ pub enum ServerFrame {
     RefreshNow {
         command_id: String,
         include_location: bool,
+    },
+    SelfUpdate {
+        command_id: String,
+        path: String,
+        sha256: String,
     },
 }
 
@@ -194,6 +209,18 @@ pub fn encode_telemetry_frame(kind: &str, p: &TelemetryPayload) -> String {
     push_escaped(&mut s, p.arch);
     s.push_str(",\"agent_version\":");
     push_escaped(&mut s, p.agent_version);
+    if let Some(sha) = &p.binary_sha256 {
+        s.push_str(",\"binary_sha256\":");
+        push_escaped(&mut s, sha);
+    }
+    if let Some(k) = &p.kernel {
+        s.push_str(",\"kernel\":");
+        push_escaped(&mut s, k);
+    }
+    if let Some(m) = &p.model {
+        s.push_str(",\"model\":");
+        push_escaped(&mut s, m);
+    }
     s.push_str(",\"default_kind\":\"");
     s.push_str(p.default_kind.as_str());
     s.push('"');
@@ -221,6 +248,10 @@ pub fn encode_telemetry_frame(kind: &str, p: &TelemetryPayload) -> String {
         if let Some(sub) = &n.subnet_prefix {
             s.push_str(",\"subnet_prefix\":");
             push_escaped(&mut s, sub);
+        }
+        if let Some(vpn) = &n.vpn_ip {
+            s.push_str(",\"vpn_ip\":");
+            push_escaped(&mut s, vpn);
         }
         s.push('}');
     }
@@ -262,6 +293,24 @@ pub fn encode_telemetry_frame(kind: &str, p: &TelemetryPayload) -> String {
     );
     if let Some(load) = p.footprint.load_avg_1m {
         let _ = write!(s, ",\"load_avg_1m\":{load:.2}");
+    }
+    if let Some(cpu) = p.footprint.cpu_percent {
+        let _ = write!(s, ",\"cpu_percent\":{cpu:.1}");
+    }
+    if let Some(temp) = p.footprint.temp_celsius {
+        let _ = write!(s, ",\"temp_celsius\":{temp:.1}");
+    }
+    if let Some(mu) = p.footprint.mem_used_mib {
+        let _ = write!(s, ",\"mem_used_mib\":{mu}");
+    }
+    if let Some(mt) = p.footprint.mem_total_mib {
+        let _ = write!(s, ",\"mem_total_mib\":{mt}");
+    }
+    if let Some(du) = p.footprint.disk_used_gib {
+        let _ = write!(s, ",\"disk_used_gib\":{du:.1}");
+    }
+    if let Some(dt) = p.footprint.disk_total_gib {
+        let _ = write!(s, ",\"disk_total_gib\":{dt:.1}");
     }
     let _ = write!(s, "}},\"timestamp\":{}}}\n", p.timestamp);
     s
@@ -362,6 +411,11 @@ pub fn parse_server_frame(line: &str) -> Option<ServerFrame> {
             command_id: json_str(line, "command_id")?,
             mac_address: json_str(line, "mac_address")?,
             broadcast_ip: json_str(line, "broadcast_ip"),
+        }),
+        "self_update" => Some(ServerFrame::SelfUpdate {
+            command_id: json_str(line, "command_id")?,
+            path: json_str(line, "path")?,
+            sha256: json_str(line, "sha256")?,
         }),
         "power_command" => {
             let command_id = json_str(line, "command_id")?;

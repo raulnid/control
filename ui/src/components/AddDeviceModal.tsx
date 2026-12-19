@@ -35,27 +35,27 @@ export function AddDeviceModal({ onClose }: AddDeviceModalProps) {
         exit={{ opacity: 0, scale: 0.96, y: 12 }}
         transition={{ type: "spring", stiffness: 380, damping: 30 }}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#202020] border border-[#E6E5E0] dark:border-[#323230] shadow-2xl overflow-hidden"
+        className="w-full max-w-lg rounded-[22px] apple-glass overflow-hidden"
       >
-        <div className="px-5 py-4 border-b border-[#EFEFED] dark:border-[#2B2B29] flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-black/[0.055] dark:border-white/[0.07] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-[#F7F7F5] dark:bg-[#2B2B29] border border-[#E6E5E0] dark:border-[#383835] flex items-center justify-center text-[#1F1F1D] dark:text-[#EFEFED]">
-              <Terminal className="w-3.5 h-3.5" />
+            <div className="w-8 h-8 rounded-[10px] apple-surface flex items-center justify-center text-[#1C1C1E] dark:text-[#F5F5F7]">
+              <Terminal className="w-4 h-4" />
             </div>
             <div>
-              <h2 className="text-[14px] font-semibold text-[#1F1F1D] dark:text-[#EFEFED]">
-                Enroll a Linux Device (step-ca mTLS)
+              <h2 className="text-[14.5px] font-semibold tracking-[-0.02em] text-[#1C1C1E] dark:text-[#F5F5F7]">
+                Enroll a Linux Device
               </h2>
-              <p className="text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
-                Sub-MB static Rust agent · RAM-locked · auto-renewing mTLS cert
+              <p className="text-[11.5px] text-[#8E8E93]">
+                Pure openssl + curl · auto-renewing mTLS cert · automatic updates
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-lg text-[#787774] hover:bg-[#F2F2EF] dark:hover:bg-[#2C2C2A] cursor-pointer"
+            className="p-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] text-[#636366] dark:text-[#AEAEB2] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
 

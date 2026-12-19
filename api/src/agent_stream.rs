@@ -67,6 +67,8 @@ pub async fn handle_agent_stream(
         let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
         let mut ping_interval = tokio::time::interval(Duration::from_secs(45));
         ping_interval.tick().await;
+        let mut update_check_interval = tokio::time::interval(Duration::from_secs(12 * 3600));
+        update_check_interval.tick().await;
 
         loop {
             tokio::select! {
@@ -116,6 +118,22 @@ pub async fn handle_agent_stream(
                         ping.push(b'\n');
                         if out_tx_reader.try_send(Bytes::from(ping)).is_err() {
                             break;
+                        }
+                    }
+                }
+                _ = update_check_interval.tick() => {
+                    if let Some(dev_id) = active_device_id.as_deref() {
+                        if let Some(dev) = state_reader.get_device(dev_id) {
+                            if let Some(upd) = state_reader.maybe_build_auto_update(
+                                dev_id,
+                                &dev.arch,
+                                dev.binary_sha256.as_deref(),
+                            ) {
+                                if let Ok(mut buf) = serde_json::to_vec(&upd) {
+                                    buf.push(b'\n');
+                                    let _ = out_tx_reader.try_send(Bytes::from(buf));
+                                }
+                            }
                         }
                     }
                 }
@@ -169,7 +187,18 @@ fn process_agent_frame(
                     .map(|n| n.local_ip.as_str())
                     .unwrap_or("unknown")
             );
+            let arch = payload.arch.clone();
+            let agent_sha = payload.binary_sha256.clone();
             state.upsert_telemetry(payload);
+
+            // Auto-push self-update over the live mTLS stream if this agent is behind the server binary
+            if let Some(upd) = state.maybe_build_auto_update(&dev_id, &arch, agent_sha.as_deref()) {
+                eprintln!("[control-api] pushing auto-update to {dev_id} (arch={arch})");
+                if let Ok(mut buf) = serde_json::to_vec(&upd) {
+                    buf.push(b'\n');
+                    let _ = out_tx.try_send(Bytes::from(buf));
+                }
+            }
         }
         AgentFrame::Telemetry(payload) => {
             let dev_id = payload.device_id.clone();

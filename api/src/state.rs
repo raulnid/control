@@ -1,16 +1,17 @@
 use bytes::Bytes;
 use control_shared::{
     AgentFootprint, BatteryInfo, BatteryStatus, ConnectionKind, DeviceKind, DeviceRecord,
-    LocationInfo, LocationSource, NetworkInfo, ServerFrame, TelemetryPayload, UiEvent,
+    LocationInfo, LocationSource, NetworkInfo, ServerFrame, Sha256, TelemetryPayload, UiEvent,
     build_wol_packet, parse_mac,
 };
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 
 pub fn now_unix_secs() -> u64 {
@@ -29,10 +30,13 @@ pub struct AppState {
     pub started_at: Instant,
     store_path: PathBuf,
     pub binaries_dir: Option<PathBuf>,
+    /// Cached `arch -> (binary_path, sha256_hex)` scanned from `binaries_dir` at startup.
+    pub agent_binaries: HashMap<String, (PathBuf, String)>,
     pub agent_url: Option<String>,
     pub tls_enabled: bool,
     devices: RwLock<HashMap<String, DeviceRecord>>,
     connections: RwLock<HashMap<String, AgentConn>>,
+    last_update_push: RwLock<HashMap<String, Instant>>,
     pub ui_tx: broadcast::Sender<UiEvent>,
     next_id: AtomicU64,
 }
@@ -68,16 +72,30 @@ impl AppState {
             }
         }
 
+        let agent_binaries = binaries_dir
+            .as_deref()
+            .map(scan_agent_binaries)
+            .unwrap_or_default();
+        for (arch, (path, sha)) in &agent_binaries {
+            eprintln!(
+                "[control-api] agent binary ready: arch={arch} sha256={}.. ({})",
+                &sha[..8],
+                path.display()
+            );
+        }
+
         let (ui_tx, _) = broadcast::channel(256);
 
         let state = Arc::new(Self {
             started_at: Instant::now(),
             store_path,
             binaries_dir,
+            agent_binaries,
             agent_url,
             tls_enabled,
             devices: RwLock::new(loaded),
             connections: RwLock::new(HashMap::new()),
+            last_update_push: RwLock::new(HashMap::new()),
             ui_tx,
             next_id: AtomicU64::new(1),
         });
@@ -127,6 +145,7 @@ impl AppState {
 
     pub fn upsert_telemetry(&self, payload: TelemetryPayload) -> DeviceRecord {
         let now = now_unix_secs();
+        let update_available = self.has_newer_binary(&payload.arch, payload.binary_sha256.as_deref());
         let record = {
             let mut guard = self.devices.write().unwrap();
             let entry = guard
@@ -139,6 +158,10 @@ impl AppState {
                     os: payload.os.clone(),
                     arch: payload.arch.clone(),
                     agent_version: payload.agent_version.clone(),
+                    binary_sha256: payload.binary_sha256.clone(),
+                    update_available,
+                    kernel: payload.kernel.clone(),
+                    model: payload.model.clone(),
                     online: true,
                     last_seen: now,
                     network: payload.network.clone(),
@@ -152,6 +175,16 @@ impl AppState {
             entry.os = payload.os;
             entry.arch = payload.arch;
             entry.agent_version = payload.agent_version;
+            if payload.binary_sha256.is_some() {
+                entry.binary_sha256 = payload.binary_sha256;
+            }
+            entry.update_available = update_available;
+            if payload.kernel.is_some() {
+                entry.kernel = payload.kernel;
+            }
+            if payload.model.is_some() {
+                entry.model = payload.model;
+            }
             entry.online = true;
             entry.last_seen = now;
             if payload.network.is_some() {
@@ -172,6 +205,65 @@ impl AppState {
             device: record.clone(),
         });
         record
+    }
+
+    pub fn has_newer_binary(&self, arch: &str, agent_sha256: Option<&str>) -> bool {
+        let Some((_, server_sha)) = self.agent_binaries.get(arch) else {
+            return false;
+        };
+        match agent_sha256 {
+            Some(sha) => !sha.eq_ignore_ascii_case(server_sha),
+            None => true,
+        }
+    }
+
+    /// Build a `ServerFrame::SelfUpdate` if a newer binary exists for `arch` and cooldown elapsed.
+    pub fn maybe_build_auto_update(
+        &self,
+        device_id: &str,
+        arch: &str,
+        agent_sha256: Option<&str>,
+    ) -> Option<ServerFrame> {
+        let (_, server_sha) = self.agent_binaries.get(arch)?;
+        if agent_sha256.is_some_and(|s| s.eq_ignore_ascii_case(server_sha)) {
+            return None;
+        }
+        {
+            let mut pushes = self.last_update_push.write().unwrap();
+            if pushes
+                .get(device_id)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+            {
+                return None;
+            }
+            pushes.insert(device_id.to_string(), Instant::now());
+        }
+        Some(ServerFrame::SelfUpdate {
+            command_id: self.next_command_id(),
+            path: format!("/api/v1/agent/binary/{arch}"),
+            sha256: server_sha.clone(),
+        })
+    }
+
+    pub async fn dispatch_manual_update(&self, device_id: &str) -> Result<(String, String), String> {
+        let dev = self
+            .get_device(device_id)
+            .ok_or_else(|| format!("device '{device_id}' not found"))?;
+        let (_, server_sha) = self
+            .agent_binaries
+            .get(&dev.arch)
+            .ok_or_else(|| format!("no server binary available for arch '{}'", dev.arch))?;
+        let command_id = self.next_command_id();
+        let frame = ServerFrame::SelfUpdate {
+            command_id: command_id.clone(),
+            path: format!("/api/v1/agent/binary/{}", dev.arch),
+            sha256: server_sha.clone(),
+        };
+        self.send_frame(device_id, &frame).await?;
+        Ok((
+            command_id,
+            format!("pushed self-update ({}..) to {}", &server_sha[..8], dev.name),
+        ))
     }
 
     pub fn record_heartbeat(&self, device_id: &str, rss_kib: u64) {
@@ -401,6 +493,40 @@ impl AppState {
     }
 }
 
+fn scan_agent_binaries(dir: &Path) -> HashMap<String, (PathBuf, String)> {
+    let mut map = HashMap::new();
+    for arch in ["x86_64", "aarch64"] {
+        let named = dir.join(format!("control-agent-linux-{arch}"));
+        let candidate = if named.is_file() {
+            Some(named)
+        } else if arch == std::env::consts::ARCH && dir.join("control-agent").is_file() {
+            Some(dir.join("control-agent"))
+        } else {
+            None
+        };
+        if let Some(path) = candidate {
+            if let Some(sha) = file_sha256(&path) {
+                map.insert(arch.to_string(), (path, sha));
+            }
+        }
+    }
+    map
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize_hex())
+}
+
 fn send_local_wol(mac_str: &str, broadcast_ip: Option<&str>) -> Result<(), String> {
     let mac = parse_mac(mac_str).map_err(|e| e.to_string())?;
     let packet = build_wol_packet(mac);
@@ -445,6 +571,10 @@ fn demo_devices() -> Vec<DeviceRecord> {
             os: "Arch Linux".to_string(),
             arch: "x86_64".to_string(),
             agent_version: "0.1.0".to_string(),
+            binary_sha256: None,
+            update_available: false,
+            kernel: Some("6.12.4-arch1-1".to_string()),
+            model: Some("Custom Workstation".to_string()),
             online: false,
             last_seen: now.saturating_sub(1840),
             network: Some(NetworkInfo {
@@ -455,6 +585,7 @@ fn demo_devices() -> Vec<DeviceRecord> {
                 mac_address: Some("D8:BB:C1:4A:90:12".to_string()),
                 broadcast_ip: Some("192.168.1.255".to_string()),
                 subnet_prefix: Some("192.168.1.0/24".to_string()),
+                vpn_ip: None,
             }),
             battery: None,
             auto_location: Some(LocationInfo {
@@ -467,9 +598,15 @@ fn demo_devices() -> Vec<DeviceRecord> {
             }),
             pinned_location: None,
             footprint: Some(AgentFootprint {
-                rss_kib: 2480,
+                rss_kib: 1180,
                 uptime_secs: 43200,
                 load_avg_1m: Some(0.42),
+                cpu_percent: Some(12.4),
+                temp_celsius: Some(44.0),
+                mem_used_mib: Some(6400),
+                mem_total_mib: Some(32768),
+                disk_used_gib: Some(184.2),
+                disk_total_gib: Some(1000.0),
             }),
         },
         DeviceRecord {
@@ -480,6 +617,10 @@ fn demo_devices() -> Vec<DeviceRecord> {
             os: "Fedora Workstation 43".to_string(),
             arch: "x86_64".to_string(),
             agent_version: "0.1.0".to_string(),
+            binary_sha256: None,
+            update_available: false,
+            kernel: Some("6.12.1-300.fc43".to_string()),
+            model: Some("ThinkPad X1 Carbon Gen 11".to_string()),
             online: true,
             last_seen: now,
             network: Some(NetworkInfo {
@@ -490,6 +631,7 @@ fn demo_devices() -> Vec<DeviceRecord> {
                 mac_address: Some("AC:12:03:9F:2B:77".to_string()),
                 broadcast_ip: Some("192.168.1.255".to_string()),
                 subnet_prefix: Some("192.168.1.0/24".to_string()),
+                vpn_ip: Some("10.8.0.4 (wg0)".to_string()),
             }),
             battery: Some(BatteryInfo {
                 percent: 82,
@@ -501,14 +643,20 @@ fn demo_devices() -> Vec<DeviceRecord> {
                 lng: -3.6885,
                 accuracy_m: Some(25.0),
                 label: Some("Retiro Café, Madrid".to_string()),
-                source: LocationSource::OsLocation,
+                source: LocationSource::WifiWps,
                 updated_at: now,
             }),
             pinned_location: None,
             footprint: Some(AgentFootprint {
-                rss_kib: 2310,
+                rss_kib: 1120,
                 uptime_secs: 9820,
                 load_avg_1m: Some(0.28),
+                cpu_percent: Some(8.2),
+                temp_celsius: Some(41.5),
+                mem_used_mib: Some(4820),
+                mem_total_mib: Some(16384),
+                disk_used_gib: Some(96.4),
+                disk_total_gib: Some(512.0),
             }),
         },
         DeviceRecord {
@@ -516,9 +664,13 @@ fn demo_devices() -> Vec<DeviceRecord> {
             name: "K3s Node 01".to_string(),
             hostname: "k3s-node-01".to_string(),
             kind: DeviceKind::Server,
-            os: "Debian GNU/Linux 13".to_string(),
+            os: "Ubuntu 24.04.3 LTS".to_string(),
             arch: "x86_64".to_string(),
             agent_version: "0.1.0".to_string(),
+            binary_sha256: None,
+            update_available: false,
+            kernel: Some("6.8.0-51-generic".to_string()),
+            model: Some("OptiPlex 7080 Micro".to_string()),
             online: true,
             last_seen: now,
             network: Some(NetworkInfo {
@@ -529,6 +681,7 @@ fn demo_devices() -> Vec<DeviceRecord> {
                 mac_address: Some("B4:96:91:22:01:FE".to_string()),
                 broadcast_ip: Some("192.168.1.255".to_string()),
                 subnet_prefix: Some("192.168.1.0/24".to_string()),
+                vpn_ip: None,
             }),
             battery: None,
             auto_location: Some(LocationInfo {
@@ -541,9 +694,15 @@ fn demo_devices() -> Vec<DeviceRecord> {
             }),
             pinned_location: None,
             footprint: Some(AgentFootprint {
-                rss_kib: 2140,
+                rss_kib: 1090,
                 uptime_secs: 1842300,
                 load_avg_1m: Some(0.19),
+                cpu_percent: Some(6.5),
+                temp_celsius: Some(39.0),
+                mem_used_mib: Some(3120),
+                mem_total_mib: Some(16384),
+                disk_used_gib: Some(34.8),
+                disk_total_gib: Some(256.0),
             }),
         },
     ]

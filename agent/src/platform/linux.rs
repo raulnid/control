@@ -47,6 +47,38 @@ pub fn os_name() -> String {
     "Linux".to_string()
 }
 
+pub fn kernel_release() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn hardware_model() -> Option<String> {
+    if let Ok(m) = fs::read_to_string("/proc/device-tree/model") {
+        let trimmed = m.trim_matches('\0').trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let name = fs::read_to_string("/sys/class/dmi/id/product_name")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("System Product Name")
+                && !s.eq_ignore_ascii_case("To be filled by O.E.M.")
+                && !s.eq_ignore_ascii_case("Default string")
+        });
+    if name.is_some() {
+        return name;
+    }
+    fs::read_to_string("/sys/class/dmi/id/board_name")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Default string"))
+}
+
 pub fn detect_device_kind(has_battery: bool) -> DeviceKind {
     if let Ok(model) = fs::read_to_string("/proc/device-tree/model") {
         let lower = model.to_ascii_lowercase();
@@ -115,6 +147,8 @@ pub fn collect_network() -> Option<NetworkInfo> {
         (ConnectionKind::Ethernet, None)
     };
 
+    let vpn_ip = find_vpn_ipv4(&iface);
+
     Some(NetworkInfo {
         local_ip,
         interface: iface,
@@ -123,7 +157,41 @@ pub fn collect_network() -> Option<NetworkInfo> {
         mac_address,
         broadcast_ip,
         subnet_prefix,
+        vpn_ip,
     })
+}
+
+fn find_vpn_ipv4(primary_iface: &str) -> Option<String> {
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return None;
+        }
+        let mut cur = ifap;
+        let mut found = None;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                    let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                    if name != primary_iface
+                        && (name.starts_with("wg")
+                            || name.starts_with("tailscale")
+                            || name.starts_with("tun")
+                            || name.starts_with("zt"))
+                    {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        found = Some(format!("{ip} ({name})"));
+                        break;
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+        found
+    }
 }
 
 fn default_route_interface() -> Option<String> {
@@ -332,10 +400,126 @@ pub fn collect_footprint() -> AgentFootprint {
         .ok()
         .and_then(|s| s.split_whitespace().next()?.parse::<f32>().ok());
 
+    let cpu_percent = read_cpu_percent();
+    let temp_celsius = read_cpu_temp_celsius();
+    let (mem_used_mib, mem_total_mib) = read_mem_mib();
+    let (disk_used_gib, disk_total_gib) = read_root_disk_gib();
+
     AgentFootprint {
         rss_kib,
         uptime_secs,
         load_avg_1m,
+        cpu_percent,
+        temp_celsius,
+        mem_used_mib,
+        mem_total_mib,
+        disk_used_gib,
+        disk_total_gib,
+    }
+}
+
+fn read_cpu_percent() -> Option<f32> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PREV_IDLE: AtomicU64 = AtomicU64::new(0);
+    static PREV_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let line = stat.lines().next()?;
+    let mut vals = line.split_whitespace().skip(1).filter_map(|s| s.parse::<u64>().ok());
+    let user = vals.next()?;
+    let nice = vals.next()?;
+    let system = vals.next()?;
+    let idle = vals.next()?;
+    let iowait = vals.next().unwrap_or(0);
+    let irq = vals.next().unwrap_or(0);
+    let softirq = vals.next().unwrap_or(0);
+    let steal = vals.next().unwrap_or(0);
+
+    let idle_all = idle + iowait;
+    let total = user + nice + system + idle_all + irq + softirq + steal;
+
+    let prev_idle = PREV_IDLE.swap(idle_all, Ordering::Relaxed);
+    let prev_total = PREV_TOTAL.swap(total, Ordering::Relaxed);
+    if prev_total == 0 || total <= prev_total {
+        return None;
+    }
+
+    let dt = (total - prev_total) as f64;
+    let di = idle_all.saturating_sub(prev_idle) as f64;
+    let pct = ((dt - di) / dt * 100.0).clamp(0.0, 100.0);
+    Some((pct * 10.0).round() as f32 / 10.0)
+}
+
+fn read_cpu_temp_celsius() -> Option<f32> {
+    let entries = fs::read_dir("/sys/class/thermal").ok()?;
+    let mut best: Option<(u8, f32)> = None;
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.starts_with("thermal_zone") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(raw_temp) = fs::read_to_string(path.join("temp")) else { continue };
+        let Ok(milli_c) = raw_temp.trim().parse::<i64>() else { continue };
+        if !(10_000..=125_000).contains(&milli_c) {
+            continue;
+        }
+        let c = ((milli_c as f32 / 1000.0) * 10.0).round() / 10.0;
+        let kind = fs::read_to_string(path.join("type"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let prio = if kind.contains("x86_pkg_temp") || kind.contains("tctl") || kind.contains("cpu") {
+            3
+        } else if kind.contains("core") || kind.contains("soc") || kind.contains("acpitz") {
+            2
+        } else {
+            1
+        };
+        if best.is_none_or(|(p, _)| prio > p) {
+            best = Some((prio, c));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+fn read_mem_mib() -> (Option<u64>, Option<u64>) {
+    let Ok(content) = fs::read_to_string("/proc/meminfo") else {
+        return (None, None);
+    };
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    for line in content.lines().take(10) {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+        }
+    }
+    match (total_kib, avail_kib) {
+        (Some(t), Some(a)) => (Some(t.saturating_sub(a) / 1024), Some(t / 1024)),
+        _ => (None, None),
+    }
+}
+
+fn read_root_disk_gib() -> (Option<f32>, Option<f32>) {
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c"/".as_ptr(), &mut st) != 0 {
+            return (None, None);
+        }
+        let frsize = st.f_frsize as f64;
+        let total = (st.f_blocks as f64) * frsize;
+        let avail = (st.f_bavail as f64) * frsize;
+        if total <= 0.0 {
+            return (None, None);
+        }
+        let used = (total - avail).max(0.0);
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let used_g = ((used / gib) * 10.0).round() as f32 / 10.0;
+        let total_g = ((total / gib) * 10.0).round() as f32 / 10.0;
+        (Some(used_g), Some(total_g))
     }
 }
 

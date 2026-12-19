@@ -34,6 +34,8 @@ pub struct Config {
     pub dry_run_power: bool,
     /// Lock process memory in RAM (`mlockall`) to survive OOM/swap storms.
     pub lock_memory: bool,
+    /// Disable automatic mTLS binary self-updates pushed from the server.
+    pub disable_auto_update: bool,
 }
 
 impl Config {
@@ -62,6 +64,7 @@ impl Config {
             tls_ca: env::var("CONTROL_TLS_CA").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
             dry_run_power: env_bool("CONTROL_DRY_RUN_POWER"),
             lock_memory: env_bool("CONTROL_LOCK_MEMORY"),
+            disable_auto_update: env_bool("CONTROL_NO_AUTO_UPDATE"),
         };
 
         let mut args = env::args().skip(1);
@@ -106,6 +109,7 @@ impl Config {
                 "--tls-ca" => cfg.tls_ca = Some(PathBuf::from(next_val(&mut args, "--tls-ca")?)),
                 "--dry-run-power" => cfg.dry_run_power = true,
                 "--lock-memory" => cfg.lock_memory = true,
+                "--no-auto-update" => cfg.disable_auto_update = true,
                 other => return Err(format!("unknown argument: {other} (use --help)")),
             }
         }
@@ -187,6 +191,7 @@ fn print_help() {
                --tls-ca <PATH>          Custom CA cert PEM (step-ca) [env: CONTROL_TLS_CA]\n\
                --dry-run-power          Log shutdown/reboot/suspend instead of executing [env: CONTROL_DRY_RUN_POWER]\n\
                --lock-memory            Pin agent pages in RAM via mlockall (anti-swap) [env: CONTROL_LOCK_MEMORY]\n\
+               --no-auto-update         Disable automatic mTLS self-updates [env: CONTROL_NO_AUTO_UPDATE]\n\
            -h, --help                   Show this help",
         env!("CARGO_PKG_VERSION")
     );

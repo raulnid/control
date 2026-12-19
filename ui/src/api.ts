@@ -73,6 +73,19 @@ export async function locateDevice(
   return data;
 }
 
+export async function triggerAgentUpdate(
+  id: string
+): Promise<{ ok: boolean; command_id: string; message: string }> {
+  const res = await fetch(`${API_BASE}/api/v1/devices/${encodeURIComponent(id)}/update`, {
+    method: "POST",
+  });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok) {
+    throw new Error(data.error ?? `Update failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
 export function eventsUrl(): string {
   return `${API_BASE}/api/v1/events`;
 }

@@ -4,6 +4,7 @@ mod location;
 mod platform;
 mod stream;
 mod tls;
+mod updater;
 
 use config::Config;
 use std::sync::atomic::{AtomicBool, Ordering};

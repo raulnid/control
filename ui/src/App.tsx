@@ -8,6 +8,7 @@ import {
   locateDevice,
   patchDevice,
   sendPowerCommand,
+  triggerAgentUpdate,
 } from "./api";
 import { AddDeviceModal } from "./components/AddDeviceModal";
 import { DeviceInspector } from "./components/DeviceInspector";
@@ -26,6 +27,7 @@ import { sortDevices } from "./utils";
 export function App() {
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [connected, setConnected] = useState(false);
   const [health, setHealth] = useState<HealthInfo | null>(null);
@@ -192,6 +194,18 @@ export function App() {
     [pushToast]
   );
 
+  const handleUpdateAgent = useCallback(
+    async (id: string) => {
+      try {
+        const res = await triggerAgentUpdate(id);
+        pushToast(res.message, "success");
+      } catch (e) {
+        pushToast(e instanceof Error ? e.message : "Update failed", "error");
+      }
+    },
+    [pushToast]
+  );
+
   const handlePinPicked = useCallback(
     async (lat: number, lng: number) => {
       if (!pinningDevice) return;
@@ -250,6 +264,7 @@ export function App() {
       <MapCanvas
         devices={devices}
         selectedId={selectedId}
+        sidebarOpen={!sidebarCollapsed}
         dark={dark}
         pinningDevice={pinningDevice}
         onSelectDevice={handleSelectDevice}
@@ -279,21 +294,23 @@ export function App() {
         )}
       </AnimatePresence>
 
-      {/* Left Notion-Style Floating Sidebar */}
+      {/* Left Floating Sidebar */}
       <Sidebar
         devices={devices}
         selectedId={selectedId}
         connected={connected}
         health={health}
         dark={dark}
+        collapsed={sidebarCollapsed}
         nowMs={nowMs}
         onSelect={handleSelectDevice}
+        onToggleCollapse={setSidebarCollapsed}
         onToggleTheme={() => setDark((d) => !d)}
         onOpenAdd={() => setAddModalOpen(true)}
       />
 
       {/* Right Floating Device Inspector */}
-      <AnimatePresence mode="wait">
+      <AnimatePresence>
         {selectedDevice && (
           <DeviceInspector
             device={selectedDevice}
@@ -308,6 +325,7 @@ export function App() {
             onChangeKind={handleChangeKind}
             onPower={handlePower}
             onLocate={handleLocate}
+            onUpdateAgent={handleUpdateAgent}
             onStartPin={(dev) =>
               setPinningDevice((cur) => (cur?.id === dev.id ? null : dev))
             }

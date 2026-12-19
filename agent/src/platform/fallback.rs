@@ -17,6 +17,14 @@ pub fn os_name() -> String {
     std::env::consts::OS.to_string()
 }
 
+pub fn kernel_release() -> Option<String> {
+    None
+}
+
+pub fn hardware_model() -> Option<String> {
+    None
+}
+
 pub fn detect_device_kind(has_battery: bool) -> DeviceKind {
     if has_battery {
         DeviceKind::Laptop
@@ -38,6 +46,12 @@ pub fn collect_footprint() -> AgentFootprint {
         rss_kib: 0,
         uptime_secs: 0,
         load_avg_1m: None,
+        cpu_percent: None,
+        temp_celsius: None,
+        mem_used_mib: None,
+        mem_total_mib: None,
+        disk_used_gib: None,
+        disk_total_gib: None,
     }
 }
 

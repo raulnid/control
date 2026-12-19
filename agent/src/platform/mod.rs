@@ -41,6 +41,14 @@ pub fn os_name() -> String {
     imp::os_name()
 }
 
+pub fn kernel_release() -> Option<String> {
+    imp::kernel_release()
+}
+
+pub fn hardware_model() -> Option<String> {
+    imp::hardware_model()
+}
+
 pub fn detect_device_kind(has_battery: bool) -> DeviceKind {
     imp::detect_device_kind(has_battery)
 }
