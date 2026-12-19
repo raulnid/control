@@ -131,7 +131,7 @@ EOF
               fi
 
               git config user.name "jenkins-bot"
-              git config user.email "jenkins-bot@users.noreply.github.com"
+              git config user.email "110984932+raulnid@users.noreply.github.com"
               git add "${MANIFEST}"
               git commit -m "chore(control): bump image to ${SHORT_SHA}"
               git push origin main
