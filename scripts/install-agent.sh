@@ -37,6 +37,7 @@ INSTALL_BIN="/usr/local/bin/control-agent"
 ENV_FILE="/etc/default/control-agent"
 CERT_DIR="/etc/control"
 UNIT_FILE="/etc/systemd/system/control-agent.service"
+RENEW_BIN="/usr/local/bin/control-cert-renew"
 RENEW_SVC_FILE="/etc/systemd/system/control-cert-renew.service"
 RENEW_TMR_FILE="/etc/systemd/system/control-cert-renew.timer"
 WOL_UDEV_FILE="/etc/udev/rules.d/81-control-wol.rules"
@@ -106,7 +107,7 @@ if [[ "$UNINSTALL" == "1" ]]; then
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now control-agent control-cert-renew.timer 2>/dev/null || true
   fi
-  rm -f "$UNIT_FILE" "$RENEW_SVC_FILE" "$RENEW_TMR_FILE" "$INSTALL_BIN" "$ENV_FILE" "$WOL_UDEV_FILE" "$WATCHDOG_SYSCTL_FILE" "$WATCHDOG_SYSTEMD_FILE"
+  rm -f "$UNIT_FILE" "$RENEW_SVC_FILE" "$RENEW_TMR_FILE" "$RENEW_BIN" "$INSTALL_BIN" "$ENV_FILE" "$WOL_UDEV_FILE" "$WATCHDOG_SYSCTL_FILE" "$WATCHDOG_SYSTEMD_FILE"
   rm -rf "$CERT_DIR"
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload 2>/dev/null || true
@@ -156,7 +157,7 @@ else
   DOWNLOAD_URL="${DL_BASE}/downloads/control-agent-linux-${ARCH}"
   TMP_BIN="$(mktemp /tmp/control-agent.XXXXXX)"
   log "Downloading control-agent (${ARCH}) from ${DOWNLOAD_URL}..."
-  if command -v curl >/dev/null 2>&1 && curl -fsSL "$DOWNLOAD_URL" -o "$TMP_BIN" 2>/dev/null && [[ -s "$TMP_BIN" ]]; then
+  if command -v curl >/dev/null 2>&1 && curl -fsSL "$DOWNLOAD_URL" -o "$TMP_BIN" && [[ -s "$TMP_BIN" ]]; then
     SRC_BIN="$TMP_BIN"
   elif [[ -n "$REPO_ROOT" ]] && command -v cargo >/dev/null 2>&1; then
     log "Remote binary unavailable; compiling locally with cargo..."
@@ -168,8 +169,27 @@ else
 fi
 
 # Optional step-ca mTLS client certificate enrollment + auto-renewal timer
+# Uses pure openssl + curl against step-ca's /1.0/sign and /1.0/renew APIs (NO step-cli required!)
+extract_step_chain() {
+  # Extract "crt" and "ca" PEM strings from step-ca JSON response without jq/python
+  local json="$1"
+  local out="$2"
+  local crt ca
+  crt="$(printf '%s' "$json" | sed -n 's/.*"crt"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  ca="$(printf '%s' "$json" | sed -n 's/.*"ca"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  [[ -n "$crt" ]] || return 1
+  {
+    printf '%b\n' "$crt"
+    if [[ -n "$ca" ]]; then
+      printf '%b\n' "$ca"
+    fi
+  } > "$out"
+  openssl x509 -in "$out" -noout >/dev/null 2>&1
+}
+
 if [[ -n "$STEP_TOKEN" ]]; then
-  command -v step >/dev/null 2>&1 || err "'step' CLI is required for --step-token enrollment. Install step-cli first."
+  command -v openssl >/dev/null 2>&1 || err "'openssl' is required for --step-token enrollment."
+  command -v curl >/dev/null 2>&1 || err "'curl' is required for --step-token enrollment."
   HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"
   SUBJECT="${STEP_SUBJECT:-${HOST_SHORT}.devices.xzr.es}"
   mkdir -p "$CERT_DIR"
@@ -181,22 +201,56 @@ if [[ -n "$STEP_TOKEN" ]]; then
 
   if [[ ! -s "$TLS_CA" ]]; then
     log "Fetching Homelab Root CA from ${STEP_CA_URL}..."
-    # Trusts the host's installed Homelab Root CA via curl/TLS
     curl -fsSL "${STEP_CA_URL}/roots.pem" -o "$TLS_CA"
     chmod 0644 "$TLS_CA"
   fi
 
-  log "Enrolling mTLS client certificate for ${SUBJECT}..."
-  step ca certificate "$SUBJECT" "$TLS_CERT" "$TLS_KEY" \
-    --ca-url "$STEP_CA_URL" \
-    --root "$TLS_CA" \
-    --token "$STEP_TOKEN" \
-    --force
+  log "Generating ECDSA P-256 key and enrolling mTLS certificate for ${SUBJECT}..."
+  umask 077
+  openssl ecparam -name prime256v1 -genkey -noout -out "$TLS_KEY"
+  CSR_ESCAPED="$(openssl req -new -key "$TLS_KEY" -subj "/CN=${SUBJECT}" -addext "subjectAltName=DNS:${SUBJECT}" | awk '{printf "%s\\n", $0}')"
+  SIGN_PAYLOAD="{\"csr\":\"${CSR_ESCAPED}\",\"ott\":\"${STEP_TOKEN}\"}"
+
+  SIGN_RESP="$(curl -fsSL -X POST -H "Content-Type: application/json" --cacert "$TLS_CA" -d "$SIGN_PAYLOAD" "${STEP_CA_URL}/1.0/sign")" \
+    || err "step-ca /1.0/sign failed (check that your token is unused, <5m old, and matches ${SUBJECT})."
+
+  extract_step_chain "$SIGN_RESP" "$TLS_CERT" \
+    || err "Failed to parse certificate chain from step-ca response."
   chmod 0640 "$TLS_CERT"
   chmod 0600 "$TLS_KEY"
-  ok "Enrolled mTLS certificate at ${TLS_CERT}"
+  ok "Enrolled 30-day mTLS certificate at ${TLS_CERT}"
 
-  log "Installing systemd auto-renewal timer (every 12h)..."
+  log "Installing systemd auto-renewal timer (every 12h, renews when <7d left)..."
+  cat > "$RENEW_BIN" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+CERT="${TLS_CERT}"
+KEY="${TLS_KEY}"
+CA="${TLS_CA}"
+CA_URL="${STEP_CA_URL}"
+
+# Skip renewal if more than 7 days (604800s) remain
+if openssl x509 -checkend 604800 -noout -in "\$CERT" >/dev/null 2>&1; then
+  exit 0
+fi
+
+RESP="\$(curl -fsSL -X POST --cert "\$CERT" --key "\$KEY" --cacert "\$CA" "\${CA_URL}/1.0/renew")"
+CRT="\$(printf '%s' "\$RESP" | sed -n 's/.*"crt"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
+CHAIN_CA="\$(printf '%s' "\$RESP" | sed -n 's/.*"ca"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
+[[ -n "\$CRT" ]] || { echo "renew failed: empty crt" >&2; exit 1; }
+
+TMP="\$(mktemp)"
+trap 'rm -f "\$TMP"' EXIT
+{
+  printf '%b\\n' "\$CRT"
+  [[ -n "\$CHAIN_CA" ]] && printf '%b\\n' "\$CHAIN_CA"
+} > "\$TMP"
+openssl x509 -in "\$TMP" -noout
+install -m 0640 "\$TMP" "\$CERT"
+systemctl try-restart control-agent
+EOF
+  chmod 0755 "$RENEW_BIN"
+
   cat > "$RENEW_SVC_FILE" <<EOF
 [Unit]
 Description=Renew control-agent step-ca mTLS client certificate
@@ -204,7 +258,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/step ca renew --force --expires-in 168h ${TLS_CERT} ${TLS_KEY} --ca-url ${STEP_CA_URL} --root ${TLS_CA} --exec "systemctl try-restart control-agent"
+ExecStart=${RENEW_BIN}
 EOF
   cat > "$RENEW_TMR_FILE" <<'EOF'
 [Unit]
