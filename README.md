@@ -5,7 +5,8 @@
 
 A lightweight, self-hosted "Find My" map and remote power dashboard for Linux machines — built with a **zero-Tokio, zero-Serde Rust agent (~1.8 MiB RAM)**, a single-threaded Axum streaming hub, and a clean MapLibre + React UI.
 
-https://github.com/user-attachments/assets/fde59a49-3efc-442f-ad53-f3a60214b1ae
+<img width="860" height="494" alt="control-demo" src="https://github.com/user-attachments/assets/af501024-9f1c-449e-ac7a-6b8843cdb789" />
+
 
 > **Heads up:** I built this primarily for my own homelab and personal Linux machines. That's why it leans into opinionated things I already run — like `step-ca` for mTLS device certificates, `systemd` on the nodes, and a Kaniko `Jenkinsfile` for my cluster. That said, everything is self-contained, documented, and MIT-licensed, so if you want to spin it up yourself or borrow parts of it, go for it.
 
