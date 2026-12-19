@@ -71,7 +71,13 @@ export interface DeviceRecord {
   footprint?: AgentFootprint;
 }
 
-export type PowerAction = "wake" | "shutdown" | "reboot" | "suspend";
+export type PowerAction =
+  | "wake"
+  | "shutdown"
+  | "reboot"
+  | "suspend"
+  | "force_shutdown"
+  | "force_reboot";
 
 export type UiEvent =
   | { type: "snapshot"; devices: DeviceRecord[] }

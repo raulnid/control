@@ -8,15 +8,21 @@ Type=simple
 EnvironmentFile=-/etc/default/control-agent
 ExecStart=/usr/local/bin/control-agent
 Restart=always
-RestartSec=3
+RestartSec=2
 
-# Tight resource ceiling — agent typically uses ~2-4 MB RSS and ~0.0% idle CPU
-MemoryMax=16M
-CPUQuota=5%
+# Crash-resilient priority & OOM immunity:
+# Stays locked in physical RAM (~3-4 MB via mlockall), immune to OOM killer,
+# and scheduled ahead of runaway CPU/IO loads so Force Reboot works even when wedged.
+MemoryMax=24M
 TasksMax=16
-OOMScoreAdjust=-500
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-1000
+Nice=-20
+CPUWeight=10000
+IOSchedulingClass=realtime
+IOSchedulingPriority=0
 
-# Hardening (keeps systemctl poweroff/reboot/suspend working)
+# Keeps systemctl + SysRq + reboot(2) working while isolating temp & home
 NoNewPrivileges=no
 PrivateTmp=true
 ProtectHome=true

@@ -23,12 +23,15 @@ TLS_CERT="${CONTROL_TLS_CERT:-}"
 TLS_KEY="${CONTROL_TLS_KEY:-}"
 TLS_CA="${CONTROL_TLS_CA:-}"
 ENABLE_WOL="0"
+ENABLE_WATCHDOG="0"
 UNINSTALL="0"
 
 INSTALL_BIN="/usr/local/bin/control-agent"
 ENV_FILE="/etc/default/control-agent"
 UNIT_FILE="/etc/systemd/system/control-agent.service"
 WOL_UDEV_FILE="/etc/udev/rules.d/81-control-wol.rules"
+WATCHDOG_SYSCTL_FILE="/etc/sysctl.d/99-control-crash-recovery.conf"
+WATCHDOG_SYSTEMD_FILE="/etc/systemd/system.conf.d/99-control-watchdog.conf"
 
 usage() {
   cat <<'EOF'
@@ -46,6 +49,7 @@ OPTIONS:
       --tls-key <PATH>     Client mTLS private key PEM (step-ca)
       --tls-ca <PATH>      Custom CA certificate PEM (step-ca)
       --enable-wol         Enable Wake-on-LAN on active Ethernet NIC (udev + ethtool)
+      --watchdog           Enable kernel panic auto-reboot & hardware watchdog (30s)
       --uninstall          Stop, disable, and remove control-agent from this machine
   -h, --help               Show this help
 EOF
@@ -68,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     --tls-key)      TLS_KEY="$2"; shift 2 ;;
     --tls-ca)       TLS_CA="$2"; shift 2 ;;
     --enable-wol)   ENABLE_WOL="1"; shift ;;
+    --watchdog)     ENABLE_WATCHDOG="1"; shift ;;
     --uninstall)    UNINSTALL="1"; shift ;;
     -h|--help)      usage; exit 0 ;;
     *)              err "Unknown option: $1 (use --help)" ;;
@@ -87,7 +92,7 @@ if [[ "$UNINSTALL" == "1" ]]; then
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now control-agent 2>/dev/null || true
   fi
-  rm -f "$UNIT_FILE" "$INSTALL_BIN" "$ENV_FILE" "$WOL_UDEV_FILE"
+  rm -f "$UNIT_FILE" "$INSTALL_BIN" "$ENV_FILE" "$WOL_UDEV_FILE" "$WATCHDOG_SYSCTL_FILE" "$WATCHDOG_SYSTEMD_FILE"
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload 2>/dev/null || true
   fi
@@ -184,11 +189,17 @@ ExecStart=/usr/local/bin/control-agent
 Restart=always
 RestartSec=3
 
-# Tight resource ceiling — agent typically uses ~3-4 MB RSS and ~0.0% idle CPU
-MemoryMax=16M
-CPUQuota=5%
+# Crash-resilient priority & OOM immunity:
+# Locked in physical RAM (~3-4 MB via mlockall), immune to OOM killer,
+# and scheduled ahead of runaway CPU/IO loads so Force Reboot works even when wedged.
+MemoryMax=24M
 TasksMax=16
-OOMScoreAdjust=-500
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-1000
+Nice=-20
+CPUWeight=10000
+IOSchedulingClass=realtime
+IOSchedulingPriority=0
 
 NoNewPrivileges=no
 PrivateTmp=true
@@ -217,6 +228,25 @@ EOF
   else
     echo "note: 'ethtool' is not installed; install it to enable Wake-on-LAN automatically."
   fi
+fi
+
+if [[ "$ENABLE_WATCHDOG" == "1" ]]; then
+  log "Configuring kernel crash auto-recovery (sysctl + systemd hardware watchdog)..."
+  cat > "$WATCHDOG_SYSCTL_FILE" <<'EOF'
+# Auto-reboot 10s after a kernel panic / oops and enable Magic SysRq for emergency Force Reboot
+kernel.panic = 10
+kernel.panic_on_oops = 1
+kernel.sysrq = 1
+EOF
+  sysctl --system >/dev/null 2>&1 || sysctl -p "$WATCHDOG_SYSCTL_FILE" >/dev/null 2>&1 || true
+
+  mkdir -p /etc/systemd/system.conf.d
+  cat > "$WATCHDOG_SYSTEMD_FILE" <<'EOF'
+[Manager]
+RuntimeWatchdogSec=30s
+RebootWatchdogSec=2min
+EOF
+  ok "Enabled kernel panic auto-reboot (10s) and systemd hardware watchdog (30s)"
 fi
 
 if command -v systemctl >/dev/null 2>&1; then

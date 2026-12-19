@@ -52,6 +52,8 @@ pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
     Vec::new()
 }
 
+pub fn lock_memory_for_crash_resilience() {}
+
 pub fn trigger_power_action(action: PowerAction) -> Result<String, String> {
     Err(format!(
         "power action {action:?} is not yet implemented for {}",

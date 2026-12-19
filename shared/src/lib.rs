@@ -116,6 +116,8 @@ pub enum PowerAction {
     Shutdown,
     Reboot,
     Suspend,
+    ForceShutdown,
+    ForceReboot,
 }
 
 /// Frames sent from Agent -> API over the persistent HTTP stream (NDJSON).

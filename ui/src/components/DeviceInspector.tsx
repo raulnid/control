@@ -20,6 +20,7 @@ import {
   Trash2,
   Wifi,
   X,
+  Zap,
 } from "lucide-react";
 import type { DeviceKind, DeviceRecord, PowerAction } from "../types";
 import {
@@ -289,40 +290,80 @@ export function DeviceInspector({
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-4 gap-1.5">
-              <ActionButton
-                icon={<Crosshair className="w-4 h-4" />}
-                label="Locate"
-                busy={busyAction === "locate"}
-                onClick={triggerLocate}
-              />
-              <ActionButton
-                icon={<MoonStar className="w-4 h-4" />}
-                label="Sleep"
-                busy={busyAction === "suspend"}
-                onClick={() => triggerPower("suspend")}
-              />
-              <ActionButton
-                icon={<RotateCw className="w-4 h-4" />}
-                label="Reboot"
-                busy={busyAction === "reboot"}
-                active={pendingConfirm === "reboot"}
-                onClick={() =>
-                  setPendingConfirm(pendingConfirm === "reboot" ? null : "reboot")
-                }
-              />
-              <ActionButton
-                icon={<PowerOff className="w-4 h-4" />}
-                label="Shut down"
-                tone="danger"
-                busy={busyAction === "shutdown"}
-                active={pendingConfirm === "shutdown"}
-                onClick={() =>
-                  setPendingConfirm(
-                    pendingConfirm === "shutdown" ? null : "shutdown"
-                  )
-                }
-              />
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-4 gap-1.5">
+                <ActionButton
+                  icon={<Crosshair className="w-4 h-4" />}
+                  label="Locate"
+                  busy={busyAction === "locate"}
+                  onClick={triggerLocate}
+                />
+                <ActionButton
+                  icon={<MoonStar className="w-4 h-4" />}
+                  label="Sleep"
+                  busy={busyAction === "suspend"}
+                  onClick={() => triggerPower("suspend")}
+                />
+                <ActionButton
+                  icon={<RotateCw className="w-4 h-4" />}
+                  label="Reboot"
+                  busy={busyAction === "reboot"}
+                  active={pendingConfirm === "reboot"}
+                  onClick={() =>
+                    setPendingConfirm(pendingConfirm === "reboot" ? null : "reboot")
+                  }
+                />
+                <ActionButton
+                  icon={<PowerOff className="w-4 h-4" />}
+                  label="Shut down"
+                  tone="danger"
+                  busy={busyAction === "shutdown"}
+                  active={pendingConfirm === "shutdown"}
+                  onClick={() =>
+                    setPendingConfirm(
+                      pendingConfirm === "shutdown" ? null : "shutdown"
+                    )
+                  }
+                />
+              </div>
+
+              {/* Emergency Kernel SysRq Row (works even if systemd/D-Bus/disk is frozen) */}
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    setPendingConfirm(
+                      pendingConfirm === "force_reboot" ? null : "force_reboot"
+                    )
+                  }
+                  title="Zero-fork kernel SysRq reboot (works when OS/systemd is frozen)"
+                  className={`py-1.5 px-2.5 rounded-lg border text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                    pendingConfirm === "force_reboot"
+                      ? "bg-amber-600 text-white border-amber-600"
+                      : "bg-[#F7F7F5] dark:bg-[#252523] text-[#787774] dark:text-[#9B9A97] border-[#ECECE8] dark:border-[#30302E] hover:text-amber-700 dark:hover:text-amber-400 hover:border-amber-300/70 dark:hover:border-amber-900"
+                  }`}
+                >
+                  <Zap className="w-3 h-3" />
+                  <span>Force Reboot</span>
+                </button>
+                <button
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    setPendingConfirm(
+                      pendingConfirm === "force_shutdown" ? null : "force_shutdown"
+                    )
+                  }
+                  title="Zero-fork kernel SysRq immediate poweroff"
+                  className={`py-1.5 px-2.5 rounded-lg border text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                    pendingConfirm === "force_shutdown"
+                      ? "bg-rose-600 text-white border-rose-600"
+                      : "bg-[#F7F7F5] dark:bg-[#252523] text-[#787774] dark:text-[#9B9A97] border-[#ECECE8] dark:border-[#30302E] hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-300/70 dark:hover:border-rose-900"
+                  }`}
+                >
+                  <Zap className="w-3 h-3" />
+                  <span>Force Off</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -340,7 +381,11 @@ export function DeviceInspector({
                   <span className="text-[12px] text-rose-800 dark:text-rose-200">
                     {pendingConfirm === "shutdown"
                       ? `Shut down ${device.name}?`
-                      : `Reboot ${device.name}?`}
+                      : pendingConfirm === "reboot"
+                        ? `Reboot ${device.name}?`
+                        : pendingConfirm === "force_reboot"
+                          ? `Hard-reboot ${device.name} via kernel SysRq?`
+                          : `Hard power-off ${device.name} via kernel SysRq?`}
                   </span>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button

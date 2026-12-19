@@ -20,6 +20,9 @@ async fn main() {
         }
     };
 
+    // Lock our tiny ~3-4 MB footprint in RAM so OOM/swap storms cannot page out the agent.
+    platform::lock_memory_for_crash_resilience();
+
     let mut state = AgentState::init(&cfg);
     eprintln!(
         "[control-agent] starting v{} device_id={} host={} kind={:?} server={}",

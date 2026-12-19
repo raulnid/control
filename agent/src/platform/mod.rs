@@ -65,6 +65,10 @@ pub async fn scan_wifi_aps() -> Vec<WifiAccessPoint> {
     imp::scan_wifi_aps().await
 }
 
+pub fn lock_memory_for_crash_resilience() {
+    imp::lock_memory_for_crash_resilience();
+}
+
 pub fn trigger_power_action(action: PowerAction, dry_run: bool) -> Result<String, String> {
     if dry_run {
         return Ok(format!("[dry-run] would execute power action: {action:?}"));

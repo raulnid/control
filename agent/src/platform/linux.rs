@@ -632,13 +632,43 @@ fn is_locally_administered_mac(mac: &str) -> bool {
     (first_byte & 0x03) != 0
 }
 
+/// Lock agent pages in physical RAM (`mlockall`) so OOM/swap storms can never page it out.
+/// Best-effort: silently logs and continues if unprivileged without CAP_IPC_LOCK.
+pub fn lock_memory_for_crash_resilience() {
+    unsafe {
+        let rc = libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE);
+        if rc == 0 {
+            eprintln!("[control-agent] locked process memory in RAM (mlockall)");
+        }
+    }
+}
+
 /// Schedule power action after a tiny delay so the HTTP stream ACK flushes cleanly first.
 pub fn trigger_power_action(action: PowerAction) -> Result<String, String> {
+    match action {
+        PowerAction::ForceShutdown | PowerAction::ForceReboot => {
+            let is_reboot = matches!(action, PowerAction::ForceReboot);
+            // Spawn an OS thread (no fork/exec, no D-Bus, no systemd!) so it works even if
+            // userspace, disk I/O, or systemd is completely wedged.
+            let _ = std::thread::Builder::new()
+                .name("force-power".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    force_kernel_power(is_reboot);
+                });
+            return Ok(format!(
+                "scheduled zero-fork kernel {action:?} (SysRq + reboot syscall)"
+            ));
+        }
+        PowerAction::Wake => return Err("wake action must be sent via WakeOnLan".to_string()),
+        _ => {}
+    }
+
     let (cmd, args): (&str, &[&str]) = match action {
         PowerAction::Shutdown => ("systemctl", &["poweroff"]),
         PowerAction::Reboot => ("systemctl", &["reboot"]),
         PowerAction::Suspend => ("systemctl", &["suspend"]),
-        PowerAction::Wake => return Err("wake action must be sent via WakeOnLan".to_string()),
+        PowerAction::Wake | PowerAction::ForceShutdown | PowerAction::ForceReboot => unreachable!(),
     };
 
     let cmd_owned = cmd.to_string();
@@ -662,4 +692,32 @@ pub fn trigger_power_action(action: PowerAction) -> Result<String, String> {
     });
 
     Ok(format!("scheduled {action:?} via {cmd}"))
+}
+
+/// Zero-fork, zero-D-Bus kernel emergency poweroff/reboot:
+/// 1. Attempts Magic SysRq emergency sync ('s') + remount RO ('u') + immediate boot/off ('b'/'o').
+/// 2. Falls back directly to `libc::sync()` + `libc::reboot(2)` syscall if SysRq is unavailable.
+fn force_kernel_power(is_reboot: bool) {
+    // Enable all SysRq functions if running as root
+    let _ = fs::write("/proc/sys/kernel/sysrq", b"1\n");
+
+    // Best-effort emergency sync + remount read-only (non-blocking SysRq writes)
+    let _ = fs::write("/proc/sysrq-trigger", b"s");
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = fs::write("/proc/sysrq-trigger", b"u");
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Immediate kernel reboot ('b') or poweroff ('o') via SysRq
+    let _ = fs::write("/proc/sysrq-trigger", if is_reboot { b"b" } else { b"o" });
+
+    // Direct kernel syscall fallback if /proc/sysrq-trigger didn't execute
+    unsafe {
+        libc::sync();
+        let cmd = if is_reboot {
+            libc::LINUX_REBOOT_CMD_RESTART
+        } else {
+            libc::LINUX_REBOOT_CMD_POWER_OFF
+        };
+        libc::reboot(cmd);
+    }
 }
