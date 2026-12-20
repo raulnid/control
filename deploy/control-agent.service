@@ -22,8 +22,10 @@ CPUWeight=10000
 IOSchedulingClass=realtime
 IOSchedulingPriority=0
 
-# Sandbox hardening while preserving systemctl, SysRq, reboot(2), and atomic self-update
-NoNewPrivileges=no
+# Sandbox hardening while preserving systemctl, SysRq, reboot(2), cert renewal, and signed OTA self-update
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /etc/control-agent /proc/sys/kernel/sysrq /proc/sysrq-trigger
 PrivateTmp=true
 ProtectHome=true
 ProtectKernelModules=true

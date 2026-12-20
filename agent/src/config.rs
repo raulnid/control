@@ -34,10 +34,25 @@ pub struct Config {
     pub lock_memory: bool,
     /// Disable automatic mTLS binary self-updates pushed from the server.
     pub disable_auto_update: bool,
+    /// Pinned 32-byte Ed25519 public key required to authenticate OTA binary updates.
+    /// When unset, all OTA updates are refused (fail-closed).
+    pub ota_pubkey: Option<[u8; 32]>,
+    /// Pre-flight self-check mode used during OTA staging: verify binary/config and exit 0.
+    pub self_check: bool,
 }
 
 impl Config {
     pub fn from_env_and_args() -> Result<Self, String> {
+        let mut ota_pubkey_hex: Option<String> = env::var("CONTROL_OTA_PUBKEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                option_env!("CONTROL_OTA_PUBKEY")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+
         let mut cfg = Self {
             server_url: env::var("CONTROL_SERVER")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
@@ -71,6 +86,8 @@ impl Config {
             dry_run_power: env_bool("CONTROL_DRY_RUN_POWER"),
             lock_memory: env_bool("CONTROL_LOCK_MEMORY"),
             disable_auto_update: env_bool("CONTROL_NO_AUTO_UPDATE"),
+            ota_pubkey: None,
+            self_check: false,
         };
 
         let mut args = env::args().skip(1);
@@ -118,8 +135,16 @@ impl Config {
                 "--dry-run-power" => cfg.dry_run_power = true,
                 "--lock-memory" => cfg.lock_memory = true,
                 "--no-auto-update" => cfg.disable_auto_update = true,
+                "--ota-pubkey" => ota_pubkey_hex = Some(next_val(&mut args, "--ota-pubkey")?),
+                "--self-check" => cfg.self_check = true,
                 other => return Err(format!("unknown argument: {other} (use --help)")),
             }
+        }
+
+        if let Some(hex) = ota_pubkey_hex {
+            cfg.ota_pubkey = Some(parse_hex_32(&hex).ok_or_else(|| {
+                "invalid --ota-pubkey / CONTROL_OTA_PUBKEY: expected 64 hex characters (32-byte Ed25519 public key)".to_string()
+            })?);
         }
 
         cfg.server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
@@ -231,9 +256,23 @@ fn print_help() {
                --dry-run-power          Log shutdown/reboot/suspend instead of executing [env: CONTROL_DRY_RUN_POWER]\n\
                --lock-memory            Pin agent pages in RAM via mlockall (anti-swap) [env: CONTROL_LOCK_MEMORY]\n\
                --no-auto-update         Disable automatic mTLS self-updates [env: CONTROL_NO_AUTO_UPDATE]\n\
+               --ota-pubkey <HEX>       Pinned 32-byte Ed25519 pubkey (64 hex) for signed OTA updates [env: CONTROL_OTA_PUBKEY]\n\
+               --self-check             Verify binary health and exit 0 (used during OTA staging)\n\
            -h, --help                   Show this help",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+pub fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

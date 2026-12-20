@@ -11,8 +11,52 @@ use tokio_rustls::TlsAcceptor;
 /// Verified client certificate identity attached to each mTLS agent request.
 #[derive(Debug, Clone)]
 pub struct PeerIdentity {
-    /// Subject Common Name (or SHA-256 fallback of the Subject DN) stable across certificate renewals.
+    /// Subject Common Name (`OID 2.5.4.3`) if present in the leaf client certificate.
+    pub cn: Option<String>,
+    /// Stable subject string (`cn` when present, else hashed Subject DN / leaf cert).
     pub subject: String,
+}
+
+/// Derive and authorize an authoritative `device_id` from a verified mTLS client certificate.
+///
+/// When `device_domain` is configured (e.g. `devices.example.com`), the leaf certificate's
+/// Subject Common Name MUST be `<label>.<device_domain>` with a single valid DNS label,
+/// rejecting unrelated client certificates (DB certs, internal service certs, ACME certs)
+/// even if they chain to the same root CA.
+pub fn authorize_peer_device_id(
+    peer: &PeerIdentity,
+    device_domain: Option<&str>,
+) -> Result<String, String> {
+    let cn = peer
+        .cn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "client certificate is missing a Subject Common Name (CN)".to_string())?;
+
+    if let Some(raw_domain) = device_domain {
+        let domain = raw_domain
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let suffix = format!(".{domain}");
+        let label = cn.strip_suffix(&suffix).ok_or_else(|| {
+            format!("client cert CN '{cn}' does not match required '*.{domain}' device domain")
+        })?;
+        if label.is_empty() || label.contains('.') || !control_shared::is_valid_device_id(label) {
+            return Err(format!(
+                "client cert CN '{cn}' has invalid device label '{label}' for domain '{domain}'"
+            ));
+        }
+        return Ok(label.to_string());
+    }
+
+    if !control_shared::is_valid_device_id(cn) {
+        return Err(format!(
+            "client cert CN '{cn}' is not a valid device identifier"
+        ));
+    }
+    Ok(cn.to_string())
 }
 
 /// Build an optional TLS/mTLS acceptor (ready for step-ca certificates).
@@ -80,42 +124,58 @@ pub fn build_tls_acceptor(cfg: &Config) -> Result<Option<TlsAcceptor>, String> {
 /// so certificate renewals keep the exact same identity while preventing cross-device spoofing.
 pub fn extract_peer_identity(certs: &[CertificateDer<'_>]) -> Option<PeerIdentity> {
     let leaf = certs.first()?.as_ref();
-    let subject = extract_subject_cn(leaf).unwrap_or_else(|| {
+    let (cn, fallback) = extract_subject_cn_and_fallback(leaf);
+    let subject = cn.clone().or(fallback).unwrap_or_else(|| {
         let mut h = Sha256::new();
         h.update(leaf);
         format!("sha256:{}", &h.finalize_hex()[..24])
     });
-    Some(PeerIdentity { subject })
+    Some(PeerIdentity { cn, subject })
 }
 
 /// Minimal zero-dependency ASN.1 DER extractor for X.509 Subject Common Name (OID `2.5.4.3`).
-fn extract_subject_cn(cert_der: &[u8]) -> Option<String> {
+fn extract_subject_cn_and_fallback(cert_der: &[u8]) -> (Option<String>, Option<String>) {
     // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, ... }
-    let cert_body = read_der_tlv(cert_der, 0x30)?.0;
-    let tbs_body = read_der_tlv(cert_body, 0x30)?.0;
+    let Some((cert_body, _)) = read_der_tlv(cert_der, 0x30) else {
+        return (None, None);
+    };
+    let Some((tbs_body, _)) = read_der_tlv(cert_body, 0x30) else {
+        return (None, None);
+    };
 
     let mut rem = tbs_body;
     // Optional explicit version [0]
     if rem.first() == Some(&0xA0) {
-        rem = read_der_tlv(rem, 0xA0)?.1;
+        let Some((_, next)) = read_der_tlv(rem, 0xA0) else {
+            return (None, None);
+        };
+        rem = next;
     }
     // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE), validity (SEQUENCE)
-    rem = read_der_tlv(rem, 0x02)?.1;
-    rem = read_der_tlv(rem, 0x30)?.1;
-    rem = read_der_tlv(rem, 0x30)?.1;
-    rem = read_der_tlv(rem, 0x30)?.1;
+    for tag in [0x02u8, 0x30, 0x30, 0x30] {
+        let Some((_, next)) = read_der_tlv(rem, tag) else {
+            return (None, None);
+        };
+        rem = next;
+    }
     // subject (SEQUENCE of RDN SETs)
-    let subject_body = read_der_tlv(rem, 0x30)?.0;
+    let Some((subject_body, _)) = read_der_tlv(rem, 0x30) else {
+        return (None, None);
+    };
 
     // OID 2.5.4.3 (id-at-commonName) DER encoding: 06 03 55 04 03
     const CN_OID: &[u8] = &[0x55, 0x04, 0x03];
     let mut rdn_rem = subject_body;
     while !rdn_rem.is_empty() {
-        let (set_body, next_rdn) = read_der_tlv(rdn_rem, 0x31)?;
+        let Some((set_body, next_rdn)) = read_der_tlv(rdn_rem, 0x31) else {
+            break;
+        };
         rdn_rem = next_rdn;
         let mut attr_rem = set_body;
         while !attr_rem.is_empty() {
-            let (seq_body, next_attr) = read_der_tlv(attr_rem, 0x30)?;
+            let Some((seq_body, next_attr)) = read_der_tlv(attr_rem, 0x30) else {
+                break;
+            };
             attr_rem = next_attr;
             if let Some((oid, val_rem)) = read_der_tlv(seq_body, 0x06)
                 && oid == CN_OID
@@ -124,7 +184,7 @@ fn extract_subject_cn(cert_der: &[u8]) -> Option<String> {
             {
                 let trimmed = cn.trim();
                 if !trimmed.is_empty() {
-                    return Some(trimmed.to_ascii_lowercase());
+                    return (Some(trimmed.to_ascii_lowercase()), None);
                 }
             }
         }
@@ -134,9 +194,9 @@ fn extract_subject_cn(cert_der: &[u8]) -> Option<String> {
     if !subject_body.is_empty() {
         let mut h = Sha256::new();
         h.update(subject_body);
-        return Some(format!("dn:{}", &h.finalize_hex()[..24]));
+        return (None, Some(format!("dn:{}", &h.finalize_hex()[..24])));
     }
-    None
+    (None, None)
 }
 
 fn read_der_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
@@ -206,8 +266,45 @@ mod tests {
         let cert = tlv(0x30, &tlv(0x30, &tbs));
 
         assert_eq!(
-            extract_subject_cn(&cert).as_deref(),
+            extract_subject_cn_and_fallback(&cert).0.as_deref(),
             Some("node1.devices.local")
         );
+    }
+
+    #[test]
+    fn enforces_device_domain_cn_suffix() {
+        let ok_peer = PeerIdentity {
+            cn: Some("node1.devices.example.com".into()),
+            subject: "node1.devices.example.com".into(),
+        };
+        assert_eq!(
+            authorize_peer_device_id(&ok_peer, Some("devices.example.com")).as_deref(),
+            Ok("node1")
+        );
+
+        for bad_cn in [
+            "postgres.db.example.com",
+            "openbao.example.com",
+            "devices.example.com",
+            "evil-devices.example.com",
+            "sub.node1.devices.example.com",
+            ".devices.example.com",
+        ] {
+            let p = PeerIdentity {
+                cn: Some(bad_cn.into()),
+                subject: bad_cn.into(),
+            };
+            assert!(
+                authorize_peer_device_id(&p, Some("devices.example.com")).is_err(),
+                "expected rejection for CN '{bad_cn}'"
+            );
+        }
+
+        let no_cn = PeerIdentity {
+            cn: None,
+            subject: "dn:123456".into(),
+        };
+        assert!(authorize_peer_device_id(&no_cn, Some("devices.example.com")).is_err());
+        assert!(authorize_peer_device_id(&no_cn, None).is_err());
     }
 }

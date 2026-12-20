@@ -29,12 +29,19 @@ pub struct AgentConn {
     pub tx: mpsc::Sender<Bytes>,
 }
 
+pub struct AgentBinaryInfo {
+    pub path: PathBuf,
+    pub sha256: String,
+    /// Optional 64-byte Ed25519 signature (128 hex chars) read from `<binary>.sig` over the raw SHA-256 digest.
+    pub signature: Option<String>,
+}
+
 pub struct AppState {
     pub started_at: Instant,
     store_path: PathBuf,
     pub binaries_dir: Option<PathBuf>,
-    /// Cached `arch -> (binary_path, sha256_hex)` scanned from `binaries_dir` at startup.
-    pub agent_binaries: HashMap<String, (PathBuf, String)>,
+    /// Cached `arch -> AgentBinaryInfo` scanned from `binaries_dir` at startup.
+    pub agent_binaries: HashMap<String, AgentBinaryInfo>,
     pub agent_url: Option<String>,
     pub public_url: Option<String>,
     pub step_ca_url: Option<String>,
@@ -42,7 +49,7 @@ pub struct AppState {
     pub tls_enabled: bool,
     devices: RwLock<HashMap<String, DeviceRecord>>,
     connections: RwLock<HashMap<String, AgentConn>>,
-    /// Maps `device_id -> mTLS certificate subject` to prevent cross-device hijacking.
+    /// Maps `device_id -> mTLS certificate subject` (persisted via `DeviceRecord.cert_subject`).
     cert_owners: RwLock<HashMap<String, String>>,
     last_update_push: RwLock<HashMap<String, Instant>>,
     /// Pre-serialized SSE lines (`data: {...}\n\n`) shared zero-copy across all connected browsers.
@@ -88,16 +95,25 @@ impl AppState {
             }
         }
 
+        // Restore persisted mTLS ownership from devices.json so restarts never reopen a hijack window.
+        let mut loaded_owners: HashMap<String, String> = HashMap::new();
+        for dev in loaded.values() {
+            if let Some(ref subj) = dev.cert_subject {
+                loaded_owners.insert(dev.id.clone(), subj.clone());
+            }
+        }
+
         let agent_binaries = meta
             .binaries_dir
             .as_deref()
             .map(scan_agent_binaries)
             .unwrap_or_default();
-        for (arch, (path, sha)) in &agent_binaries {
+        for (arch, info) in &agent_binaries {
             eprintln!(
-                "[control-api] agent binary ready: arch={arch} sha256={}.. ({})",
-                &sha[..8],
-                path.display()
+                "[control-api] agent binary ready: arch={arch} sha256={}.. signed={} ({})",
+                &info.sha256[..8],
+                info.signature.is_some(),
+                info.path.display()
             );
         }
 
@@ -115,7 +131,7 @@ impl AppState {
             tls_enabled: meta.tls_enabled,
             devices: RwLock::new(loaded),
             connections: RwLock::new(HashMap::new()),
-            cert_owners: RwLock::new(HashMap::new()),
+            cert_owners: RwLock::new(loaded_owners),
             last_update_push: RwLock::new(HashMap::new()),
             ui_tx,
             dirty: AtomicBool::new(false),
@@ -184,7 +200,11 @@ impl AppState {
             .insert(device_id.to_string(), AgentConn { conn_id, tx });
     }
 
-    pub fn upsert_telemetry(&self, mut payload: TelemetryPayload) -> Result<DeviceRecord, String> {
+    pub fn upsert_telemetry(
+        &self,
+        mut payload: TelemetryPayload,
+        cert_subject: Option<&str>,
+    ) -> Result<DeviceRecord, String> {
         if !is_valid_device_id(&payload.device_id) {
             return Err("invalid device_id".to_string());
         }
@@ -194,15 +214,17 @@ impl AppState {
         let update_available =
             self.has_newer_binary(&payload.arch, payload.binary_sha256.as_deref());
 
-        let record = {
+        let (record, owner_changed) = {
             let mut guard = self.devices.write().unwrap();
             if !guard.contains_key(&payload.device_id) && guard.len() >= MAX_DEVICES {
                 return Err(format!("device limit ({MAX_DEVICES}) reached"));
             }
+            let mut owner_changed = false;
             let entry = guard
                 .entry(payload.device_id.clone())
                 .or_insert_with(|| DeviceRecord {
                     id: payload.device_id.clone(),
+                    cert_subject: cert_subject.map(ToOwned::to_owned),
                     name: payload.hostname.clone(),
                     hostname: payload.hostname.clone(),
                     kind: payload.default_kind,
@@ -222,6 +244,12 @@ impl AppState {
                     footprint: payload.footprint.clone(),
                 });
 
+            if let Some(subj) = cert_subject
+                && entry.cert_subject.as_deref() != Some(subj)
+            {
+                entry.cert_subject = Some(subj.to_string());
+                owner_changed = true;
+            }
             entry.hostname = payload.hostname;
             entry.os = payload.os;
             entry.arch = payload.arch;
@@ -248,10 +276,14 @@ impl AppState {
             if payload.footprint.is_some() {
                 entry.footprint = payload.footprint;
             }
-            entry.clone()
+            (entry.clone(), owner_changed)
         };
 
-        self.mark_dirty();
+        if owner_changed {
+            self.flush_now();
+        } else {
+            self.mark_dirty();
+        }
         self.broadcast_ui(&UiEvent::DeviceUpdated {
             device: Box::new(record.clone()),
         });
@@ -259,24 +291,28 @@ impl AppState {
     }
 
     pub fn has_newer_binary(&self, arch: &str, agent_sha256: Option<&str>) -> bool {
-        let Some((_, server_sha)) = self.agent_binaries.get(arch) else {
+        let Some(info) = self.agent_binaries.get(arch) else {
             return false;
         };
+        if info.signature.is_none() {
+            return false;
+        }
         match agent_sha256 {
-            Some(sha) => !sha.eq_ignore_ascii_case(server_sha),
+            Some(sha) => !sha.eq_ignore_ascii_case(&info.sha256),
             None => true,
         }
     }
 
-    /// Build a `ServerFrame::SelfUpdate` if a newer binary exists for `arch` and cooldown elapsed.
+    /// Build a `ServerFrame::SelfUpdate` if a newer *signed* binary exists for `arch` and cooldown elapsed.
     pub fn maybe_build_auto_update(
         &self,
         device_id: &str,
         arch: &str,
         agent_sha256: Option<&str>,
     ) -> Option<ServerFrame> {
-        let (_, server_sha) = self.agent_binaries.get(arch)?;
-        if agent_sha256.is_some_and(|s| s.eq_ignore_ascii_case(server_sha)) {
+        let info = self.agent_binaries.get(arch)?;
+        let sig = info.signature.as_ref()?;
+        if agent_sha256.is_some_and(|s| s.eq_ignore_ascii_case(&info.sha256)) {
             return None;
         }
         {
@@ -292,7 +328,8 @@ impl AppState {
         Some(ServerFrame::SelfUpdate {
             command_id: self.next_command_id(),
             path: format!("/api/v1/agent/binary/{arch}"),
-            sha256: server_sha.clone(),
+            sha256: info.sha256.clone(),
+            signature: Some(sig.clone()),
         })
     }
 
@@ -303,22 +340,30 @@ impl AppState {
         let dev = self
             .get_device(device_id)
             .ok_or_else(|| format!("device '{device_id}' not found"))?;
-        let (_, server_sha) = self
+        let info = self
             .agent_binaries
             .get(&dev.arch)
             .ok_or_else(|| format!("no server binary available for arch '{}'", dev.arch))?;
+        let sig = info.signature.as_ref().ok_or_else(|| {
+            format!(
+                "server binary for arch '{}' is not signed (missing {}.sig)",
+                dev.arch,
+                info.path.display()
+            )
+        })?;
         let command_id = self.next_command_id();
         let frame = ServerFrame::SelfUpdate {
             command_id: command_id.clone(),
             path: format!("/api/v1/agent/binary/{}", dev.arch),
-            sha256: server_sha.clone(),
+            sha256: info.sha256.clone(),
+            signature: Some(sig.clone()),
         };
         self.send_frame(device_id, &frame).await?;
         Ok((
             command_id,
             format!(
-                "pushed self-update ({}..) to {}",
-                &server_sha[..8],
+                "pushed signed self-update ({}..) to {}",
+                &info.sha256[..8],
                 dev.name
             ),
         ))
@@ -633,7 +678,7 @@ fn sanitize_telemetry(p: &mut TelemetryPayload) {
     }
 }
 
-fn scan_agent_binaries(dir: &Path) -> HashMap<String, (PathBuf, String)> {
+fn scan_agent_binaries(dir: &Path) -> HashMap<String, AgentBinaryInfo> {
     let mut map = HashMap::new();
     for arch in ["x86_64", "aarch64"] {
         let named = dir.join(format!("control-agent-linux-{arch}"));
@@ -645,9 +690,21 @@ fn scan_agent_binaries(dir: &Path) -> HashMap<String, (PathBuf, String)> {
             None
         };
         if let Some(path) = candidate
-            && let Some(sha) = file_sha256(&path)
+            && let Some(sha256) = file_sha256(&path)
         {
-            map.insert(arch.to_string(), (path, sha));
+            let sig_path = PathBuf::from(format!("{}.sig", path.display()));
+            let signature = fs::read_to_string(&sig_path)
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            map.insert(
+                arch.to_string(),
+                AgentBinaryInfo {
+                    path,
+                    sha256,
+                    signature,
+                },
+            );
         }
     }
     map
@@ -710,6 +767,7 @@ fn demo_devices() -> Vec<DeviceRecord> {
     vec![
         DeviceRecord {
             id: "demo-workstation".to_string(),
+            cert_subject: None,
             name: "Desk Rig".to_string(),
             hostname: "desk-rig".to_string(),
             kind: DeviceKind::Desktop,
@@ -756,6 +814,7 @@ fn demo_devices() -> Vec<DeviceRecord> {
         },
         DeviceRecord {
             id: "demo-thinkpad".to_string(),
+            cert_subject: None,
             name: "ThinkPad X1".to_string(),
             hostname: "thinkpad-x1".to_string(),
             kind: DeviceKind::Laptop,
@@ -806,6 +865,7 @@ fn demo_devices() -> Vec<DeviceRecord> {
         },
         DeviceRecord {
             id: "demo-homelab".to_string(),
+            cert_subject: None,
             name: "K3s Node 01".to_string(),
             hostname: "k3s-node-01".to_string(),
             kind: DeviceKind::Server,
@@ -851,4 +911,68 @@ fn demo_devices() -> Vec<DeviceRecord> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_ownership_persists_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "control-state-persist-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let meta = || AppConfigMeta {
+            data_dir: dir.clone(),
+            binaries_dir: None,
+            agent_url: None,
+            public_url: None,
+            step_ca_url: None,
+            device_domain: Some("devices.example.com".into()),
+            tls_enabled: true,
+            seed_demo: false,
+        };
+
+        let st1 = AppState::new(meta());
+        st1.claim_device_ownership("node1", "node1.devices.example.com")
+            .unwrap();
+        st1.upsert_telemetry(
+            TelemetryPayload {
+                device_id: "node1".into(),
+                hostname: "node1".into(),
+                os: "Arch Linux".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.1.0".into(),
+                binary_sha256: None,
+                kernel: None,
+                model: None,
+                default_kind: DeviceKind::Server,
+                network: None,
+                battery: None,
+                location: None,
+                footprint: None,
+                timestamp: now_unix_secs(),
+            },
+            Some("node1.devices.example.com"),
+        )
+        .unwrap();
+        st1.flush_now();
+
+        // Simulate full API pod restart: reload from the same data_dir
+        let st2 = AppState::new(meta());
+        assert!(
+            st2.claim_device_ownership("node1", "node1.devices.example.com")
+                .is_ok()
+        );
+        assert!(
+            st2.claim_device_ownership("node1", "attacker.devices.example.com")
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

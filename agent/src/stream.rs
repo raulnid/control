@@ -446,6 +446,7 @@ pub fn run_session(
     cfg: &Config,
     state: &mut AgentState,
     shutdown: &AtomicBool,
+    ota_pending: &mut bool,
 ) -> Result<(), String> {
     let full_url = format!("{}/api/v1/agent/stream", cfg.server_url);
     let (is_https, host, port, path) =
@@ -599,6 +600,7 @@ pub fn run_session(
                     &mut tx,
                     &mut last_sent_sig,
                     shutdown,
+                    ota_pending,
                 )?;
                 last_tx_at = Instant::now();
             }
@@ -656,6 +658,7 @@ pub fn run_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_server_frame(
     frame: ServerFrame,
     cfg: &Config,
@@ -664,9 +667,15 @@ fn handle_server_frame(
     tx: &mut TxScratch,
     last_sent_sig: &mut u64,
     shutdown: &AtomicBool,
+    ota_pending: &mut bool,
 ) -> Result<(), String> {
     match frame {
-        ServerFrame::Ack => {}
+        ServerFrame::Ack => {
+            if *ota_pending {
+                updater::confirm_ota_healthy();
+                *ota_pending = false;
+            }
+        }
         ServerFrame::Ping => {
             let fp = platform::collect_footprint();
             encode_heartbeat_into(&mut tx.frame_buf, platform::now_unix_secs(), fp.rss_kib);
@@ -709,6 +718,7 @@ fn handle_server_frame(
             command_id,
             path,
             sha256,
+            signature,
         } => {
             if cfg.disable_auto_update {
                 encode_command_result_into(
@@ -731,13 +741,15 @@ fn handle_server_frame(
                 return Ok(());
             }
             eprintln!(
-                "[control-agent] starting mTLS self-update from {path} (sha256={}..)",
+                "[control-agent] starting signed mTLS self-update from {path} (sha256={}..)",
                 &sha256[..sha256.len().min(8)]
             );
             match updater::perform_self_update(
                 &cfg.server_url,
                 &path,
                 &sha256,
+                signature.as_deref(),
+                cfg.ota_pubkey.as_ref(),
                 state.tls_config.clone(),
             ) {
                 Ok(msg) => {

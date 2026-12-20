@@ -225,7 +225,7 @@ pub async fn download_agent_binary(
     let sha = filename
         .strip_prefix("control-agent-linux-")
         .and_then(|arch| state.agent_binaries.get(arch))
-        .map(|(_, s)| s.as_str());
+        .map(|info| info.sha256.as_str());
 
     stream_binary_response(&target_path, sha, &req_headers).await
 }
@@ -403,10 +403,10 @@ pub async fn download_agent_by_arch(
     Path(arch): Path<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let Some((path, sha256)) = state.agent_binaries.get(&arch) else {
+    let Some(info) = state.agent_binaries.get(&arch) else {
         return (StatusCode::NOT_FOUND, "binary for arch not found").into_response();
     };
-    stream_binary_response(path, Some(sha256.as_str()), &req_headers).await
+    stream_binary_response(&info.path, Some(info.sha256.as_str()), &req_headers).await
 }
 
 pub async fn trigger_update(
@@ -613,32 +613,35 @@ mod tests {
     async fn patch_device_validates_coords_and_updates_metadata() {
         let state = test_state();
         state
-            .upsert_telemetry(TelemetryPayload {
-                device_id: "dev-test01".into(),
-                hostname: "node-test".into(),
-                os: "Arch Linux".into(),
-                arch: "x86_64".into(),
-                agent_version: "0.1.0".into(),
-                binary_sha256: None,
-                kernel: None,
-                model: None,
-                default_kind: DeviceKind::Server,
-                network: None,
-                battery: None,
-                location: None,
-                footprint: Some(AgentFootprint {
-                    rss_kib: 1500,
-                    uptime_secs: 60,
-                    load_avg_1m: None,
-                    cpu_percent: None,
-                    temp_celsius: None,
-                    mem_used_mib: None,
-                    mem_total_mib: None,
-                    disk_used_gib: None,
-                    disk_total_gib: None,
-                }),
-                timestamp: now_unix_secs(),
-            })
+            .upsert_telemetry(
+                TelemetryPayload {
+                    device_id: "dev-test01".into(),
+                    hostname: "node-test".into(),
+                    os: "Arch Linux".into(),
+                    arch: "x86_64".into(),
+                    agent_version: "0.1.0".into(),
+                    binary_sha256: None,
+                    kernel: None,
+                    model: None,
+                    default_kind: DeviceKind::Server,
+                    network: None,
+                    battery: None,
+                    location: None,
+                    footprint: Some(AgentFootprint {
+                        rss_kib: 1500,
+                        uptime_secs: 60,
+                        load_avg_1m: None,
+                        cpu_percent: None,
+                        temp_celsius: None,
+                        mem_used_mib: None,
+                        mem_total_mib: None,
+                        disk_used_gib: None,
+                        disk_total_gib: None,
+                    }),
+                    timestamp: now_unix_secs(),
+                },
+                Some("node-test.devices.example.com"),
+            )
             .unwrap();
 
         // Reject out-of-range coordinates

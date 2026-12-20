@@ -64,7 +64,7 @@ Numbers from release builds (`opt-level = "z"`, fat LTO, single codegen unit, st
 - **Zero-async Linux agent (`agent/`)** — Instead of pulling in Tokio, Hyper, and Serde, the agent runs a single blocking `libc::poll()` loop over synchronous `rustls` + HTTP/1.1 chunked NDJSON streaming. Telemetry reads `/proc` and `/sys` into stack buffers, caches sysfs paths via `OnceLock`, queries IPv4 + VPN addresses in a single `getifaddrs()` pass, hashes quantized snapshots with zero-allocation FNV-1a to skip duplicate sends, and writes each chunk in a single syscall from a reusable scratch buffer.
 - **Built to survive crashing hosts** — Passing `--watchdog` to the installer pins the agent's pages in physical RAM (`mlockall`), marks it OOM-immune (`OOMScoreAdjust=-1000`, `Nice=-20`, realtime I/O), enables `kernel.panic = 10` + a 30s systemd hardware watchdog, and powers the UI's **Force Reboot / Force Off** actions using zero-fork `/proc/sysrq-trigger` (`s` → `u` → `b`/`o`) + `reboot(2)`.
 - **No `step-cli` required on devices** — Enrolling a machine against `step-ca` and renewing its 30-day client certificate every 12h uses pure `openssl` + `curl` against `/1.0/sign` and `/1.0/renew`.
-- **Verified OTA self-updates** — `control-api` computes SHA-256 hashes of bundled agent binaries at startup and pushes `SelfUpdate` frames over the live stream when an agent connects (and every 12h). The agent streams the new binary in 8 KiB chunks into an exclusive `O_CREAT|O_EXCL` temp file, verifies the ELF magic + constant-time SHA-256 digest, and atomically `rename()`s over itself.
+- **Ed25519-signed OTA self-updates with automatic rollback** — `control-api` only pushes binaries that have a detached Ed25519 `.sig` file (signed offline with `control-api --sign-binary`, keeping the private key off the server). The agent fails closed without a pinned Ed25519 public key (`--ota-pubkey` / `CONTROL_OTA_PUBKEY`), verifies the signature (`ring`) + ELF magic + SHA-256, runs a pre-flight `--self-check` on the staged binary, backs up the live binary to `.prev`, and automatically rolls back if the new binary crash-loops or fails to receive `ServerFrame::Ack` within 60s.
 - **Layered geolocation** — Hardware GPS (`gpsd`) → `GeoClue2` → Wi-Fi BSSID positioning via [BeaconDB](https://beacondb.net/) over HTTPS → HTTPS IP fallback (`get.geojs.io`), plus click-on-map manual pins for wired servers.
 - **Wake-on-LAN relay** — Waking a sleeping desktop automatically picks the best online peer agent on the same subnet/SSID to relay the 102-byte magic packet (plus a direct LAN broadcast fallback from the server).
 
@@ -72,11 +72,11 @@ Numbers from release builds (`opt-level = "z"`, fat LTO, single codegen unit, st
 
 ## Security Model
 
-- **Split listeners in production (`--agent-bind`)** — The browser UI/REST port (`:8080`) has `/api/v1/agent/stream` disabled and sits behind your reverse proxy / SSO (e.g. Authentik, Authelia, Tailscale). Agents connect exclusively to the dedicated mTLS listener (`:8443`).
-- **mTLS certificate-to-device binding** — On mTLS connections, `control-api` extracts the verified client certificate's Subject CN (using a tiny zero-dependency ASN.1 DER parser) and binds each `device_id` to that subject. One compromised device cert cannot spoof or hijack another device, while certificate renewals with the same CN work transparently.
+- **Split listeners + proxy-auth enforcement (`--agent-bind`, `--require-auth-header`)** — The browser UI/REST port (`:8080`) has `/api/v1/agent/stream` disabled, sits behind your reverse proxy / SSO (e.g. Authentik, Authelia), and can enforce the proxy-injected identity header (`--require-auth-header X-authentik-username` + optional `--allowed-users`) so bypassing the proxy returns `401`/`403` instead of handing out power control. Agents connect exclusively to the dedicated mTLS listener (`:8443`).
+- **Cryptographic mTLS device identity & domain enforcement** — On mTLS connections, `control-api` ignores client-claimed `device_id` headers/payloads and derives the authoritative `device_id` directly from the verified leaf certificate's Subject CN (zero-dep ASN.1 DER parser). When `--device-domain` is set, the CN **must** match `<label>.<device-domain>` (rejecting unrelated certs under the same CA, such as DB or internal service certs), and `cert_subject` ownership is persisted to `devices.json` across restarts. For strongest isolation, point `--tls-client-ca` at a devices-only intermediate CA.
 - **No shell injection or wildcard CORS** — `Host`/`X-Forwarded-Host` headers injected into `/install.sh` are validated against a strict character allowlist; CORS is same-origin by default (`--cors-origin` is opt-in); CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, 64 KiB frame/body caps, 10s TLS handshake timeouts, and a 1024-connection semaphore are enforced out of the box.
-- **All external traffic over TLS** — Control streams, OTA binary downloads (refuses plaintext HTTP from remote hosts), Wi-Fi WPS lookups, and IP geolocation fallback all require HTTPS.
-- **Hardened runtime** — `control-api` runs as non-root (`65532:65532`) in a `FROM scratch` container (or a `ProtectSystem=strict` systemd unit); `control-agent` runs with `PrivateTmp`, `ProtectHome`, `ProtectKernelModules`, `ProtectControlGroups`, `RestrictNamespaces`, `LockPersonality`, and `MemoryDenyWriteExecute`.
+- **All external traffic over TLS** — Control streams, signed OTA binary downloads (refuses plaintext HTTP from remote hosts), Wi-Fi WPS lookups, and IP geolocation fallback all require HTTPS.
+- **Hardened runtime** — `control-api` runs as non-root (`65532:65532`) in a `FROM scratch` container (or a `ProtectSystem=strict` systemd unit); `control-agent` runs with `NoNewPrivileges=yes`, `ProtectSystem=strict` (scoped `ReadWritePaths`), `PrivateTmp`, `ProtectHome`, `ProtectKernelModules`, `ProtectControlGroups`, `RestrictNamespaces`, `LockPersonality`, and `MemoryDenyWriteExecute`.
 
 ---
 
@@ -135,6 +135,8 @@ curl -fsSL https://control.example.com/install.sh | sudo bash -s -- --uninstall
   --public-url https://control.example.com \
   --step-ca-url https://ca.example.com \
   --device-domain devices.example.com \
+  --require-auth-header X-authentik-username \
+  --allowed-users youruser \
   --tls-cert /etc/control-tls/tls.crt \
   --tls-key /etc/control-tls/tls.key \
   --tls-client-ca /etc/control-ca/ca.crt \

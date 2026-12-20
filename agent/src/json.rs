@@ -174,6 +174,7 @@ pub enum ServerFrame {
         command_id: String,
         path: String,
         sha256: String,
+        signature: Option<String>,
     },
 }
 
@@ -454,6 +455,7 @@ pub fn parse_server_frame(line: &str) -> Option<ServerFrame> {
             command_id: json_str(line, "command_id")?,
             path: json_str(line, "path")?,
             sha256: json_str(line, "sha256")?,
+            signature: json_str(line, "signature"),
         }),
         "power_command" => {
             let command_id = json_str(line, "command_id")?;
@@ -525,12 +527,13 @@ mod tests {
         );
         assert_eq!(
             parse_server_frame(
-                r#"{"type":"self_update","command_id":"cmd-2","path":"/api/v1/agent/binary/x86_64","sha256":"abc"}"#
+                r#"{"type":"self_update","command_id":"cmd-2","path":"/api/v1/agent/binary/x86_64","sha256":"abc","signature":"deadbeef"}"#
             ),
             Some(ServerFrame::SelfUpdate {
                 command_id: "cmd-2".into(),
                 path: "/api/v1/agent/binary/x86_64".into(),
                 sha256: "abc".into(),
+                signature: Some("deadbeef".into()),
             })
         );
     }

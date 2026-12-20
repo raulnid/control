@@ -185,6 +185,8 @@ pub enum ServerFrame {
         command_id: String,
         path: String,
         sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
     },
 }
 
@@ -192,6 +194,8 @@ pub enum ServerFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_subject: Option<String>,
     pub name: String,
     pub hostname: String,
     pub kind: DeviceKind,

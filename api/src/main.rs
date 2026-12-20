@@ -5,18 +5,24 @@ mod state;
 mod tls;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::{HeaderValue, Method, header};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use config::Config;
+use control_shared::Sha256;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use hyper_util::service::TowerToHyperService;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use state::{AppConfigMeta, AppState};
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -24,6 +30,8 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
+
+const OTA_SIG_DOMAIN: &[u8] = b"control-agent-ota-v1:";
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,6 +51,10 @@ const CSP_POLICY: &str = concat!(
 // Single-threaded async runtime handles thousands of concurrent HTTP streams in ~2-4 MB RSS.
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if let Some(code) = maybe_run_ota_cli() {
+        std::process::exit(code);
+    }
+
     let cfg = match Config::from_env_and_args() {
         Ok(c) => c,
         Err(e) => {
@@ -89,10 +101,8 @@ async fn main() {
         }
     });
 
-    let mut ui_app = Router::new()
-        .route("/install.sh", get(routes::install_script))
-        .route("/downloads/{filename}", get(routes::download_agent_binary))
-        .route("/api/v1/health", get(routes::health))
+    // Sensitive control & telemetry REST routes (protected by optional proxy identity header)
+    let mut protected_api = Router::new()
         .route("/api/v1/events", get(routes::ui_events))
         .route("/api/v1/devices", get(routes::list_devices))
         .route(
@@ -102,13 +112,37 @@ async fn main() {
         .route("/api/v1/devices/{id}/power", post(routes::power_command))
         .route("/api/v1/devices/{id}/locate", post(routes::locate_device))
         .route("/api/v1/devices/{id}/update", post(routes::trigger_update))
+        .layer(DefaultBodyLimit::max(64 * 1024));
+
+    if let Some(ref hdr_name) = cfg.require_auth_header {
+        let header_name = HeaderName::from_bytes(hdr_name.as_bytes()).unwrap_or_else(|e| {
+            eprintln!("[control-api] invalid --require-auth-header '{hdr_name}': {e}");
+            std::process::exit(2);
+        });
+        let auth_cfg = Arc::new(ProxyAuthConfig {
+            header_name,
+            allowed_users: cfg.allowed_users.clone(),
+        });
+        eprintln!(
+            "[control-api] enforcing proxy auth header '{}' on REST control routes (allowed_users={:?})",
+            hdr_name, cfg.allowed_users
+        );
+        protected_api =
+            protected_api.layer(middleware::from_fn_with_state(auth_cfg, require_proxy_auth));
+    }
+
+    // Public read-only health & installer bootstrap routes (matching SSO skip_path_regex)
+    let mut ui_app = Router::new()
+        .route("/api/v1/health", get(routes::health))
+        .route("/install.sh", get(routes::install_script))
+        .route("/downloads/{filename}", get(routes::download_agent_binary))
         .route(
             "/api/v1/agent/binary/{arch}",
             get(routes::download_agent_by_arch),
         )
-        .layer(DefaultBodyLimit::max(64 * 1024));
+        .merge(protected_api);
 
-    // In single-port mode, agent stream lives on the same router (without the 64 KiB body cap);
+    // In single-port mode, agent stream lives on the same router (without the 64 KiB body cap or UI auth);
     // in split mode (--agent-bind), agent stream is ONLY exposed on the dedicated mTLS listener!
     if !split_mode {
         ui_app = ui_app.route(
@@ -349,3 +383,210 @@ async fn serve_plain(
 
 #[allow(dead_code)]
 fn _assert_incoming(_: Incoming) {}
+
+#[derive(Clone)]
+struct ProxyAuthConfig {
+    header_name: HeaderName,
+    allowed_users: Vec<String>,
+}
+
+async fn require_proxy_auth(
+    State(auth): State<Arc<ProxyAuthConfig>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let user = req
+        .headers()
+        .get(&auth.header_name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(user) = user else {
+        return (StatusCode::UNAUTHORIZED, "missing proxy identity header").into_response();
+    };
+
+    if !auth.allowed_users.is_empty() && !auth.allowed_users.iter().any(|u| u == user) {
+        return (StatusCode::FORBIDDEN, "user not authorized").into_response();
+    }
+
+    next.run(req).await
+}
+
+fn maybe_run_ota_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--keygen-ota") {
+        let rng = SystemRandom::new();
+        let Ok(pkcs8) = Ed25519KeyPair::generate_pkcs8(&rng) else {
+            eprintln!("[control-api] failed to generate Ed25519 keypair");
+            return Some(1);
+        };
+        let Ok(kp) = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()) else {
+            eprintln!("[control-api] failed to parse generated Ed25519 keypair");
+            return Some(1);
+        };
+        let pub_hex = encode_hex(kp.public_key().as_ref());
+        let priv_hex = encode_hex(pkcs8.as_ref());
+        println!("OTA_PUBKEY={pub_hex}");
+        println!("OTA_PRIVKEY_PKCS8={priv_hex}");
+        return Some(0);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--sign-binary") {
+        let Some(bin_path) = args.get(pos + 1) else {
+            eprintln!("error: --sign-binary requires <BINARY_PATH>");
+            return Some(2);
+        };
+        let Some(kpos) = args.iter().position(|a| a == "--ota-key") else {
+            eprintln!("error: --sign-binary requires --ota-key <PKCS8_HEX_KEY_FILE>");
+            return Some(2);
+        };
+        let Some(key_path) = args.get(kpos + 1) else {
+            eprintln!("error: --ota-key requires <KEY_FILE>");
+            return Some(2);
+        };
+        match sign_agent_binary(Path::new(bin_path), Path::new(key_path)) {
+            Ok((sig_path, sig_hex)) => {
+                println!("signed {} -> {} ({}..)", bin_path, sig_path, &sig_hex[..16]);
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return Some(1);
+            }
+        }
+    }
+    None
+}
+
+fn sign_agent_binary(bin_path: &Path, key_path: &Path) -> Result<(String, String), String> {
+    let key_hex = fs::read_to_string(key_path)
+        .map_err(|e| format!("read key {}: {e}", key_path.display()))?;
+    let trimmed = key_hex
+        .trim()
+        .strip_prefix("OTA_PRIVKEY_PKCS8=")
+        .unwrap_or(key_hex.trim());
+    let pkcs8 =
+        decode_hex_vec(trimmed).ok_or_else(|| "invalid hex in OTA private key".to_string())?;
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8)
+        .map_err(|_| "invalid PKCS#8 Ed25519 private key".to_string())?;
+
+    let mut f = File::open(bin_path).map_err(|e| format!("open {}: {e}", bin_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read binary: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let sha_hex = hasher.finalize_hex();
+    let digest = decode_hex_vec(&sha_hex).ok_or_else(|| "internal sha256 error".to_string())?;
+    let mut msg = Vec::with_capacity(OTA_SIG_DOMAIN.len() + digest.len());
+    msg.extend_from_slice(OTA_SIG_DOMAIN);
+    msg.extend_from_slice(&digest);
+    let sig = kp.sign(&msg);
+    let sig_hex = encode_hex(sig.as_ref());
+
+    let sig_path = format!("{}.sig", bin_path.display());
+    fs::write(&sig_path, format!("{sig_hex}\n")).map_err(|e| format!("write {sig_path}: {e}"))?;
+    Ok((sig_path, sig_hex))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn decode_hex_vec(hex: &str) -> Option<Vec<u8>> {
+    let t = hex.trim();
+    if !t.len().is_multiple_of(2) || t.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(t.len() / 2);
+    for i in (0..t.len()).step_by(2) {
+        out.push(u8::from_str_radix(&t[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn http_status(addr: SocketAddr, req_raw: &str) -> u16 {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        let line = std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn proxy_auth_header_blocks_unauthenticated_and_wrong_users() {
+        let auth_cfg = Arc::new(ProxyAuthConfig {
+            header_name: HeaderName::from_static("x-authentik-username"),
+            allowed_users: vec!["raulnid".to_string()],
+        });
+        let app = Router::new()
+            .route("/api/v1/devices", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(auth_cfg, require_proxy_auth))
+            .route("/api/v1/health", get(|| async { StatusCode::OK }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = serve_plain(listener, app, Arc::new(Semaphore::new(16))).await;
+        });
+
+        // /api/v1/health stays accessible without auth header
+        assert_eq!(
+            http_status(
+                addr,
+                "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            200
+        );
+        // Missing header -> 401
+        assert_eq!(
+            http_status(
+                addr,
+                "GET /api/v1/devices HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            401
+        );
+        // Wrong user -> 403
+        assert_eq!(
+            http_status(
+                addr,
+                "GET /api/v1/devices HTTP/1.1\r\nHost: localhost\r\nX-authentik-username: intruder\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            403
+        );
+        // Allowed user -> 200
+        assert_eq!(
+            http_status(
+                addr,
+                "GET /api/v1/devices HTTP/1.1\r\nHost: localhost\r\nX-authentik-username: raulnid\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            200
+        );
+
+        handle.abort();
+    }
+}

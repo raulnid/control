@@ -89,6 +89,7 @@ name = "control-agent"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ring",
  "rustls",
  "rustls-pemfile",
 ]
@@ -106,6 +107,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

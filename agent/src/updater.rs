@@ -1,8 +1,11 @@
-//! Streaming SHA-256 + atomic mTLS binary self-updater for `control-agent`.
+//! Streaming SHA-256 + Ed25519-authenticated atomic mTLS binary self-updater with automatic rollback.
 //! Downloads new binary over the existing `step-ca` mTLS trust config in 8 KiB chunks,
-//! verifies ELF magic + constant-time SHA-256 digest, and atomically replaces the running executable.
+//! verifies ELF magic, constant-time SHA-256 digest, pinned Ed25519 signature (`ring`),
+//! pre-flight `--self-check`, backs up the previous binary to `.prev`, and rolls back
+//! automatically if the new binary crash-loops or fails to connect & receive `Ack`.
 
 use crate::location::{is_loopback_host, parse_simple_url};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use std::fs::{self, File, OpenOptions};
@@ -10,12 +13,15 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_UPDATE_BINARY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHUNK_HEADER_LEN: usize = 128;
+const MAX_PENDING_ATTEMPTS: u32 = 2;
+pub const OTA_SIG_DOMAIN: &[u8] = b"control-agent-ota-v1:";
 
 pub struct Sha256 {
     state: [u32; 8],
@@ -164,6 +170,115 @@ pub fn is_valid_sha256_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub fn decode_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Verify an Ed25519 signature (128 hex chars) over `OTA_SIG_DOMAIN || sha256_bytes(32)`
+/// against the agent's pinned 32-byte Ed25519 public key.
+pub fn verify_ota_signature(
+    pubkey: &[u8; 32],
+    sha256_hex: &str,
+    signature_hex: &str,
+) -> Result<(), String> {
+    let digest = decode_hex::<32>(sha256_hex)
+        .ok_or_else(|| "invalid SHA-256 hex digest for signature verification".to_string())?;
+    let sig = decode_hex::<64>(signature_hex)
+        .ok_or_else(|| "malformed Ed25519 signature (expected 128 hex characters)".to_string())?;
+    let mut msg = Vec::with_capacity(OTA_SIG_DOMAIN.len() + 32);
+    msg.extend_from_slice(OTA_SIG_DOMAIN);
+    msg.extend_from_slice(&digest);
+    UnparsedPublicKey::new(&ED25519, pubkey)
+        .verify(&msg, &sig)
+        .map_err(|_| "Ed25519 OTA signature verification failed".to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtaBootState {
+    Normal,
+    PendingConfirmation,
+    RolledBack,
+}
+
+fn ota_sidecar_paths(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let parent = exe_path.parent()?;
+    let name = exe_path.file_name()?.to_str()?;
+    Some((
+        parent.join(format!("{name}.prev")),
+        parent.join(format!(".{name}.ota-pending")),
+    ))
+}
+
+fn check_pending_ota_at(exe_path: &Path) -> OtaBootState {
+    let Some((prev_path, pending_path)) = ota_sidecar_paths(exe_path) else {
+        return OtaBootState::Normal;
+    };
+    let Ok(raw) = fs::read_to_string(&pending_path) else {
+        return OtaBootState::Normal;
+    };
+    let attempts: u32 = raw.trim().parse().unwrap_or(0);
+    if attempts >= MAX_PENDING_ATTEMPTS {
+        if rollback_at(exe_path, &prev_path, &pending_path).is_ok() {
+            return OtaBootState::RolledBack;
+        }
+        return OtaBootState::PendingConfirmation;
+    }
+    let _ = fs::write(&pending_path, format!("{}\n", attempts + 1));
+    OtaBootState::PendingConfirmation
+}
+
+fn rollback_at(exe_path: &Path, prev_path: &Path, pending_path: &Path) -> Result<(), String> {
+    if !prev_path.is_file() {
+        let _ = fs::remove_file(pending_path);
+        return Err("no previous backup binary available for rollback".to_string());
+    }
+    fs::rename(prev_path, exe_path).map_err(|e| {
+        format!(
+            "rollback rename {} -> {}: {e}",
+            prev_path.display(),
+            exe_path.display()
+        )
+    })?;
+    let _ = fs::remove_file(pending_path);
+    Ok(())
+}
+
+/// Inspect pending OTA marker on startup. If a newly updated binary crashed repeatedly
+/// before confirming health, atomically restore `.prev` so systemd launches the prior version.
+pub fn check_pending_ota_on_startup() -> OtaBootState {
+    let Ok(exe) = std::env::current_exe() else {
+        return OtaBootState::Normal;
+    };
+    check_pending_ota_at(&exe)
+}
+
+/// Mark the running updated binary healthy (called after mTLS stream receives `ServerFrame::Ack`).
+pub fn confirm_ota_healthy() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some((_, pending_path)) = ota_sidecar_paths(&exe)
+        && pending_path.exists()
+    {
+        let _ = fs::remove_file(&pending_path);
+        eprintln!("[control-agent] OTA update confirmed healthy (committed)");
+    }
+}
+
+/// Trigger immediate rollback to `.prev` (called if pending update fails to receive `Ack` in time).
+pub fn rollback_to_previous() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let (prev_path, pending_path) =
+        ota_sidecar_paths(&exe).ok_or_else(|| "cannot determine OTA backup paths".to_string())?;
+    rollback_at(&exe, &prev_path, &pending_path)
+}
+
 fn constant_time_eq_ascii_ignore_case(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
@@ -192,19 +307,30 @@ pub fn current_exe_sha256() -> Option<String> {
 }
 
 /// Download a new binary from `server_url + path` over the agent's mTLS connection,
-/// verify ELF magic + constant-time SHA-256 digest, and atomically swap over the running executable.
+/// verify ELF magic, constant-time SHA-256 digest, pinned Ed25519 signature, and pre-flight
+/// `--self-check`, back up the current binary to `.prev`, and atomically swap over the executable.
 pub fn perform_self_update(
     server_url: &str,
     path: &str,
     expected_sha256: &str,
+    signature_hex: Option<&str>,
+    pinned_pubkey: Option<&[u8; 32]>,
     tls_config: Option<Arc<ClientConfig>>,
 ) -> Result<String, String> {
+    let pubkey = pinned_pubkey.ok_or_else(|| {
+        "refusing self-update: no pinned Ed25519 public key configured (--ota-pubkey / CONTROL_OTA_PUBKEY)".to_string()
+    })?;
+    let sig = signature_hex
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "refusing unsigned self-update: missing Ed25519 signature".to_string())?;
     if !is_valid_update_path(path) {
         return Err(format!("refusing untrusted update path: {path}"));
     }
     if !is_valid_sha256_hex(expected_sha256) {
         return Err("refusing self-update with malformed SHA-256 digest".to_string());
     }
+    // Fail fast before even downloading if the server's announced signature does not verify.
+    verify_ota_signature(pubkey, expected_sha256, sig)?;
 
     let exe_path: PathBuf =
         std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
@@ -413,9 +539,46 @@ pub fn perform_self_update(
         ));
     }
 
+    // Re-verify Ed25519 signature over the actually downloaded binary's computed SHA-256 digest.
+    if let Err(e) = verify_ota_signature(pubkey, &actual_sha, sig) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
     #[cfg(unix)]
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("chmod update binary: {e}"))?;
+
+    // Pre-flight check: confirm the staged binary executes cleanly on this host before swapping!
+    match Command::new(&tmp_path).arg("--self-check").status() {
+        Ok(st) if st.success() => {}
+        Ok(st) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "staged update failed --self-check (exit {:?}); keeping current binary",
+                st.code()
+            ));
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "staged update could not execute --self-check ({e}); keeping current binary"
+            ));
+        }
+    }
+
+    // Back up current known-good binary to `.prev` and write pending-confirmation marker for rollback.
+    if let Some((prev_path, pending_path)) = ota_sidecar_paths(&exe_path) {
+        let prev_tmp = parent.join(format!(".control-agent.prev.{}", std::process::id()));
+        if fs::copy(&exe_path, &prev_tmp).is_ok() {
+            #[cfg(unix)]
+            let _ = fs::set_permissions(&prev_tmp, fs::Permissions::from_mode(0o755));
+            let _ = fs::rename(&prev_tmp, &prev_path);
+        } else {
+            let _ = fs::remove_file(&prev_tmp);
+        }
+        let _ = fs::write(&pending_path, b"0\n");
+    }
 
     // Atomic POSIX rename over the running executable (kernel keeps old inode mapped until exit)
     fs::rename(&tmp_path, &exe_path).map_err(|e| {
@@ -424,7 +587,7 @@ pub fn perform_self_update(
     })?;
 
     Ok(format!(
-        "updated binary to {} ({} KiB), restarting",
+        "verified & staged signed binary {} ({} KiB), restarting",
         &actual_sha[..8],
         total_bytes / 1024
     ))
@@ -538,5 +701,62 @@ mod tests {
         let c = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
         assert!(constant_time_eq_ascii_ignore_case(a, b));
         assert!(!constant_time_eq_ascii_ignore_case(a, c));
+    }
+
+    #[test]
+    fn ed25519_ota_signature_verification() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+
+        let digest_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let digest = decode_hex::<32>(digest_hex).unwrap();
+        let mut msg = Vec::new();
+        msg.extend_from_slice(OTA_SIG_DOMAIN);
+        msg.extend_from_slice(&digest);
+        let sig = kp.sign(&msg);
+        let sig_hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+
+        assert!(verify_ota_signature(&pubkey, digest_hex, &sig_hex).is_ok());
+
+        // Tampered digest must fail
+        let bad_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
+        assert!(verify_ota_signature(&pubkey, bad_digest, &sig_hex).is_err());
+
+        // Wrong public key must fail
+        let mut other_pub = pubkey;
+        other_pub[0] ^= 0xff;
+        assert!(verify_ota_signature(&other_pub, digest_hex, &sig_hex).is_err());
+    }
+
+    #[test]
+    fn pending_ota_rolls_back_after_failed_boots() {
+        let dir = std::env::temp_dir().join(format!("control-ota-rb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("control-agent");
+        let (prev, pending) = ota_sidecar_paths(&exe).unwrap();
+
+        fs::write(&exe, b"broken-new-binary").unwrap();
+        fs::write(&prev, b"known-good-old-binary").unwrap();
+        fs::write(&pending, b"0\n").unwrap();
+
+        assert_eq!(
+            check_pending_ota_at(&exe),
+            OtaBootState::PendingConfirmation
+        );
+        assert_eq!(
+            check_pending_ota_at(&exe),
+            OtaBootState::PendingConfirmation
+        );
+        assert_eq!(check_pending_ota_at(&exe), OtaBootState::RolledBack);
+
+        assert_eq!(fs::read(&exe).unwrap(), b"known-good-old-binary");
+        assert!(!pending.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

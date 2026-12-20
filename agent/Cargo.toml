@@ -9,6 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 # Zero async runtime, zero hyper, zero serde: pure std + libc::poll + sync rustls!
+# `ring` is already linked via `rustls` and reused for Ed25519 OTA signature verification.
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 

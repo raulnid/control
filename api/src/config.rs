@@ -14,7 +14,12 @@ pub struct Config {
     /// Optional `step-ca` URL injected into `/install.sh` and the UI enrollment modal.
     pub step_ca_url: Option<String>,
     /// Optional device certificate domain suffix (e.g. `devices.example.com`).
+    /// When set on an mTLS listener, client cert CNs MUST match `<label>.<device_domain>`.
     pub device_domain: Option<String>,
+    /// Optional reverse-proxy identity header required on UI/REST routes (e.g. `X-authentik-username`).
+    pub require_auth_header: Option<String>,
+    /// Optional comma-separated allowlist of usernames permitted in `require_auth_header`.
+    pub allowed_users: Vec<String>,
     /// Optional explicit CORS allowed origin (same-origin by default when unset).
     pub cors_origin: Option<String>,
     pub data_dir: PathBuf,
@@ -39,6 +44,10 @@ impl Config {
             public_url: env_opt("CONTROL_PUBLIC_URL"),
             step_ca_url: env_opt("CONTROL_STEP_CA_URL"),
             device_domain: env_opt("CONTROL_DEVICE_DOMAIN"),
+            require_auth_header: env_opt("CONTROL_AUTH_HEADER"),
+            allowed_users: env_opt("CONTROL_ALLOWED_USERS")
+                .map(|s| parse_csv_list(&s))
+                .unwrap_or_default(),
             cors_origin: env_opt("CONTROL_CORS_ORIGIN"),
             data_dir: env::var("CONTROL_DATA_DIR")
                 .map(PathBuf::from)
@@ -68,6 +77,12 @@ impl Config {
                 "--step-ca-url" => cfg.step_ca_url = Some(next_val(&mut args, "--step-ca-url")?),
                 "--device-domain" => {
                     cfg.device_domain = Some(next_val(&mut args, "--device-domain")?)
+                }
+                "--require-auth-header" => {
+                    cfg.require_auth_header = Some(next_val(&mut args, "--require-auth-header")?)
+                }
+                "--allowed-users" => {
+                    cfg.allowed_users = parse_csv_list(&next_val(&mut args, "--allowed-users")?)
                 }
                 "--cors-origin" => cfg.cors_origin = Some(next_val(&mut args, "--cors-origin")?),
                 "--data-dir" => cfg.data_dir = PathBuf::from(next_val(&mut args, "--data-dir")?),
@@ -113,6 +128,14 @@ fn env_opt(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.trim().is_empty())
 }
 
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn next_val(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next()
         .ok_or_else(|| format!("missing value for {flag}"))
@@ -131,8 +154,12 @@ fn print_help() {
                --agent-url <URL>        Public agent mTLS URL injected into /install.sh [env: CONTROL_AGENT_URL]\n\
                --public-url <URL>       Public UI URL injected into /install.sh [env: CONTROL_PUBLIC_URL]\n\
                --step-ca-url <URL>      step-ca URL injected into /install.sh & UI [env: CONTROL_STEP_CA_URL]\n\
-               --device-domain <DOM>    Device cert domain suffix [env: CONTROL_DEVICE_DOMAIN]\n\
+               --device-domain <DOM>    Enforced mTLS CN suffix (*.DOM) & enrollment domain [env: CONTROL_DEVICE_DOMAIN]\n\
+               --require-auth-header H  Require proxy identity header on REST/UI routes (e.g. X-authentik-username) [env: CONTROL_AUTH_HEADER]\n\
+               --allowed-users <LIST>   Optional comma-separated allowlist for --require-auth-header [env: CONTROL_ALLOWED_USERS]\n\
                --cors-origin <ORIGIN>   Optional allowed CORS origin [env: CONTROL_CORS_ORIGIN]\n\
+               --keygen-ota             Generate an Ed25519 OTA signing keypair (PKCS#8 hex + pubkey hex) and exit\n\
+               --sign-binary <BIN> --ota-key <KEYFILE>  Sign an agent binary into <BIN>.sig and exit\n\
                --data-dir <DIR>         Directory for persisted devices.json [default: ./data]\n\
                --static-dir <DIR>       Directory containing built Web UI (optional)\n\
                --binaries-dir <DIR>     Directory containing prebuilt control-agent binaries\n\
