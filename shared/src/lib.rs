@@ -196,6 +196,16 @@ pub struct DeviceRecord {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_not_after: Option<u64>,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub canary: bool,
     pub name: String,
     pub hostname: String,
     pub kind: DeviceKind,
@@ -224,6 +234,55 @@ pub struct DeviceRecord {
     pub pinned_location: Option<LocationInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub footprint: Option<AgentFootprint>,
+}
+
+/// Time-series telemetry sample stored for 24h/7d sparklines and location trails.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetrySample {
+    pub ts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_celsius: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_used_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_total_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rss_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lng: Option<f64>,
+}
+
+/// Immutable audit log entry for power actions, WoL, OTA updates, revocations, and deletes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: u64,
+    pub ts: u64,
+    pub actor: String,
+    pub device_id: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    pub message: String,
+}
+
+/// Persisted certificate revocation entry checked before accepting any mTLS stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokedCert {
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    pub revoked_by: String,
+    pub revoked_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl DeviceRecord {

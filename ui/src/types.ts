@@ -63,6 +63,12 @@ export interface AgentFootprint {
 
 export interface DeviceRecord {
   id: string;
+  cert_subject?: string;
+  cert_serial?: string;
+  cert_issuer?: string;
+  cert_not_after?: number;
+  revoked?: boolean;
+  canary?: boolean;
   name: string;
   hostname: string;
   kind: DeviceKind;
@@ -80,6 +86,29 @@ export interface DeviceRecord {
   auto_location?: LocationInfo;
   pinned_location?: LocationInfo;
   footprint?: AgentFootprint;
+}
+
+export interface TelemetrySample {
+  ts: number;
+  cpu_percent?: number;
+  temp_celsius?: number;
+  mem_used_mib?: number;
+  mem_total_mib?: number;
+  battery_percent?: number;
+  rss_kib?: number;
+  lat?: number;
+  lng?: number;
+}
+
+export interface AuditEntry {
+  id: number;
+  ts: number;
+  actor: string;
+  device_id: string;
+  action: string;
+  command_id?: string;
+  ok?: boolean;
+  message: string;
 }
 
 export type PowerAction =

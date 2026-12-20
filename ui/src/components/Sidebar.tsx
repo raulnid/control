@@ -5,6 +5,7 @@ import {
   BatteryCharging,
   ChevronLeft,
   ChevronRight,
+  Clock,
   EthernetPort,
   Moon,
   Plus,
@@ -38,6 +39,7 @@ interface SidebarProps {
   onToggleCollapse: (next: boolean) => void;
   onToggleTheme: () => void;
   onOpenAdd: () => void;
+  onOpenAudit: () => void;
 }
 
 export const Sidebar = memo(function Sidebar({
@@ -52,6 +54,7 @@ export const Sidebar = memo(function Sidebar({
   onToggleCollapse,
   onToggleTheme,
   onOpenAdd,
+  onOpenAudit,
 }: SidebarProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterTab>("all");
@@ -138,6 +141,14 @@ export const Sidebar = memo(function Sidebar({
               </div>
 
               <div className="flex items-center gap-0.5">
+                <motion.button
+                  whileTap={{ scale: 0.9 }}
+                  onClick={onOpenAudit}
+                  title="Audit log"
+                  className="p-1.5 rounded-[9px] text-[#636366] dark:text-[#AEAEB2] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+                >
+                  <Clock className="w-4 h-4" />
+                </motion.button>
                 <motion.button
                   whileTap={{ scale: 0.9 }}
                   onClick={onOpenAdd}

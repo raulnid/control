@@ -1,5 +1,7 @@
 mod agent_stream;
 mod config;
+mod db;
+mod metrics;
 mod routes;
 mod state;
 mod tls;
@@ -79,6 +81,32 @@ async fn main() {
         std::process::exit(2);
     }
 
+    let (db_handle, initial_devices, initial_revoked) = if cfg.db.is_configured() {
+        let db = match db::Db::connect(cfg.db.clone()).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[control-api] database connection error: {e}");
+                std::process::exit(1);
+            }
+        };
+        let devs = db.load_devices().await.unwrap_or_else(|e| {
+            eprintln!("[control-api] warning: failed to load devices from postgres: {e}");
+            Vec::new()
+        });
+        let revs = db.load_revoked().await.unwrap_or_else(|e| {
+            eprintln!("[control-api] warning: failed to load revoked certs from postgres: {e}");
+            Vec::new()
+        });
+        eprintln!(
+            "[control-api] connected to PostgreSQL (loaded {} devices, {} revoked certs)",
+            devs.len(),
+            revs.len()
+        );
+        (Some(db), Some(devs), Some(revs))
+    } else {
+        (None, None, None)
+    };
+
     let state = AppState::new(AppConfigMeta {
         data_dir: cfg.data_dir.clone(),
         binaries_dir: cfg.binaries_dir.clone(),
@@ -86,11 +114,17 @@ async fn main() {
         public_url: cfg.public_url.clone(),
         step_ca_url: cfg.step_ca_url.clone(),
         device_domain: cfg.device_domain.clone(),
+        allowed_issuer: cfg.allowed_issuer.clone(),
+        auth_header_name: cfg.require_auth_header.clone(),
+        canary_soak_secs: cfg.canary_soak_secs,
         tls_enabled: tls_acceptor.is_some(),
         seed_demo: cfg.seed_demo,
+        db: db_handle,
+        initial_devices,
+        initial_revoked,
     });
 
-    // Periodic debounced disk persistence (avoids blocking event loop on every telemetry tick)
+    // Periodic debounced disk persistence (when running without Postgres) + hourly 7d DB retention prune
     let flusher_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(10));
@@ -101,17 +135,38 @@ async fn main() {
         }
     });
 
+    if let Some(db_pruner) = state.db() {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let cutoff = state::now_unix_secs().saturating_sub(7 * 86400);
+                if let Err(e) = db_pruner.prune_old_samples(cutoff).await {
+                    eprintln!("[control-api] telemetry prune error: {e}");
+                }
+            }
+        });
+    }
+
     // Sensitive control & telemetry REST routes (protected by optional proxy identity header)
     let mut protected_api = Router::new()
         .route("/api/v1/events", get(routes::ui_events))
+        .route("/api/v1/audit", get(routes::list_audit))
         .route("/api/v1/devices", get(routes::list_devices))
         .route(
             "/api/v1/devices/{id}",
             patch(routes::patch_device).delete(routes::delete_device),
         )
+        .route("/api/v1/devices/{id}/history", get(routes::device_history))
         .route("/api/v1/devices/{id}/power", post(routes::power_command))
         .route("/api/v1/devices/{id}/locate", post(routes::locate_device))
         .route("/api/v1/devices/{id}/update", post(routes::trigger_update))
+        .route("/api/v1/devices/{id}/revoke", post(routes::revoke_device))
+        .route(
+            "/api/v1/devices/{id}/unrevoke",
+            post(routes::unrevoke_device),
+        )
         .layer(DefaultBodyLimit::max(64 * 1024));
 
     if let Some(ref hdr_name) = cfg.require_auth_header {
@@ -190,6 +245,26 @@ async fn main() {
 
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let shutdown_state = Arc::clone(&state);
+
+    // Optional dedicated internal Prometheus metrics listener (--metrics-bind 0.0.0.0:9090)
+    if let Some(ref metrics_bind) = cfg.metrics_bind {
+        let metrics_addr: SocketAddr = metrics_bind.parse().unwrap_or_else(|e| {
+            eprintln!("[control-api] invalid --metrics-bind '{metrics_bind}': {e}");
+            std::process::exit(2);
+        });
+        let metrics_listener = TcpListener::bind(metrics_addr).await.unwrap_or_else(|e| {
+            eprintln!("[control-api] failed to bind metrics {metrics_addr}: {e}");
+            std::process::exit(1);
+        });
+        let metrics_app = Router::new()
+            .route("/metrics", get(metrics::prometheus_metrics))
+            .with_state(Arc::clone(&state));
+        let metrics_limit = Arc::clone(&conn_limit);
+        eprintln!("[control-api] Prometheus metrics on http://{metrics_addr}/metrics");
+        tokio::spawn(async move {
+            let _ = serve_plain(metrics_listener, metrics_app, metrics_limit).await;
+        });
+    }
 
     if let Some(agent_bind) = &cfg.agent_bind {
         let agent_addr: SocketAddr = agent_bind.parse().unwrap_or_else(|e| {

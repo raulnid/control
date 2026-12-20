@@ -7,10 +7,13 @@ import {
   fetchHealth,
   locateDevice,
   patchDevice,
+  revokeDeviceCert,
   sendPowerCommand,
   triggerAgentUpdate,
+  unrevokeDeviceCert,
 } from "./api";
 import { AddDeviceModal } from "./components/AddDeviceModal";
+import { AuditModal } from "./components/AuditModal";
 import { DeviceInspector } from "./components/DeviceInspector";
 import { MapCanvas } from "./components/MapCanvas";
 import { Sidebar } from "./components/Sidebar";
@@ -33,6 +36,7 @@ export function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [pinningDevice, setPinningDevice] = useState<DeviceRecord | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [dark, setDark] = useState<boolean>(() => {
@@ -210,6 +214,45 @@ export function App() {
     [pushToast]
   );
 
+  const handleToggleCanary = useCallback(
+    async (id: string, canary: boolean) => {
+      try {
+        await patchDevice(id, { canary });
+        pushToast(
+          canary ? "Marked as OTA canary" : "Switched to stable OTA channel",
+          "neutral"
+        );
+      } catch (e) {
+        pushToast(e instanceof Error ? e.message : "Update failed", "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleRevoke = useCallback(
+    async (id: string) => {
+      try {
+        await revokeDeviceCert(id);
+        pushToast("Certificate revoked & agent disconnected", "success");
+      } catch (e) {
+        pushToast(e instanceof Error ? e.message : "Revoke failed", "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleUnrevoke = useCallback(
+    async (id: string) => {
+      try {
+        await unrevokeDeviceCert(id);
+        pushToast("Certificate restored", "success");
+      } catch (e) {
+        pushToast(e instanceof Error ? e.message : "Restore failed", "error");
+      }
+    },
+    [pushToast]
+  );
+
   const handlePinPicked = useCallback(
     async (lat: number, lng: number) => {
       if (!pinningDevice) return;
@@ -264,6 +307,7 @@ export function App() {
 
   const handleToggleTheme = useCallback(() => setDark((d) => !d), []);
   const handleOpenAdd = useCallback(() => setAddModalOpen(true), []);
+  const handleOpenAudit = useCallback(() => setAuditModalOpen(true), []);
   const handleCloseInspector = useCallback(() => {
     setSelectedId(null);
     setPinningDevice(null);
@@ -322,6 +366,7 @@ export function App() {
         onToggleCollapse={setSidebarCollapsed}
         onToggleTheme={handleToggleTheme}
         onOpenAdd={handleOpenAdd}
+        onOpenAudit={handleOpenAudit}
       />
 
       {/* Right Floating Device Inspector */}
@@ -338,6 +383,9 @@ export function App() {
             onPower={handlePower}
             onLocate={handleLocate}
             onUpdateAgent={handleUpdateAgent}
+            onToggleCanary={handleToggleCanary}
+            onRevoke={handleRevoke}
+            onUnrevoke={handleUnrevoke}
             onStartPin={handleStartPin}
             onClearPin={handleClearPin}
             onDelete={handleDelete}
@@ -354,6 +402,13 @@ export function App() {
             health={health}
             onClose={() => setAddModalOpen(false)}
           />
+        )}
+      </AnimatePresence>
+
+      {/* Audit Log Modal */}
+      <AnimatePresence>
+        {auditModalOpen && (
+          <AuditModal onClose={() => setAuditModalOpen(false)} />
         )}
       </AnimatePresence>
 

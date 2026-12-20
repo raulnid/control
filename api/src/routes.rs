@@ -2,7 +2,7 @@ use crate::state::{AppState, encode_sse_frame, now_unix_secs, server_rss_kib};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use control_shared::{
@@ -270,6 +270,26 @@ pub struct PatchDeviceRequest {
     pub pin_label: Option<String>,
     #[serde(default)]
     pub clear_pin: bool,
+    pub canary: Option<bool>,
+}
+
+fn extract_actor(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(ref hdr) = state.auth_header_name
+        && let Some(val) = headers
+            .get(hdr.as_str())
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return val.to_string();
+    }
+    headers
+        .get("x-authentik-username")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string()
 }
 
 pub async fn patch_device(
@@ -309,7 +329,7 @@ pub async fn patch_device(
         None
     };
 
-    match state.update_device_metadata(&id, body.name, body.kind, pinned_update) {
+    match state.update_device_metadata(&id, body.name, body.kind, pinned_update, body.canary) {
         Some(dev) => (StatusCode::OK, Json(dev)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -319,8 +339,13 @@ pub async fn patch_device(
     }
 }
 
-pub async fn delete_device(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    if state.delete_device(&id) {
+pub async fn delete_device(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let actor = extract_actor(&state, &headers);
+    if state.delete_device(&id, &actor) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         (
@@ -328,6 +353,73 @@ pub async fn delete_device(State(state): State<Arc<AppState>>, Path(id): Path<St
             Json(serde_json::json!({ "error": "device not found" })),
         )
             .into_response()
+    }
+}
+
+fn query_param<'a>(uri: &'a Uri, key: &str) -> Option<&'a str> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key && !v.is_empty()).then_some(v)
+    })
+}
+
+pub async fn device_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> impl IntoResponse {
+    let hours = query_param(&uri, "hours")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(24);
+    let samples = state.get_history(&id, hours).await;
+    Json(samples)
+}
+
+pub async fn list_audit(State(state): State<Arc<AppState>>, uri: Uri) -> impl IntoResponse {
+    let device_id = query_param(&uri, "device_id");
+    let limit = query_param(&uri, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    let entries = state.get_audit(device_id, limit).await;
+    Json(entries)
+}
+
+#[derive(Deserialize, Default)]
+pub struct RevokeRequest {
+    pub reason: Option<String>,
+}
+
+pub async fn revoke_device(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<RevokeRequest>>,
+) -> Response {
+    let actor = extract_actor(&state, &headers);
+    let reason = body.and_then(|Json(b)| b.reason);
+    match state.revoke_device(&id, &actor, reason) {
+        Ok(dev) => (StatusCode::OK, Json(dev)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn unrevoke_device(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let actor = extract_actor(&state, &headers);
+    match state.unrevoke_device(&id, &actor) {
+        Ok(dev) => (StatusCode::OK, Json(dev)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
     }
 }
 
@@ -347,51 +439,88 @@ pub struct CommandResponse {
 pub async fn power_command(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<PowerRequest>,
 ) -> Response {
+    let actor = extract_actor(&state, &headers);
     match body.action {
         PowerAction::Wake => {
             match state
                 .dispatch_wol(&id, body.relay_device_id.as_deref())
                 .await
             {
-                Ok((command_id, message)) => (
-                    StatusCode::ACCEPTED,
-                    Json(CommandResponse {
-                        ok: true,
-                        command_id,
-                        message,
-                    }),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "ok": false, "error": err })),
-                )
-                    .into_response(),
+                Ok((command_id, message)) => {
+                    state.record_audit(
+                        actor,
+                        id,
+                        "wake".to_string(),
+                        Some(command_id.clone()),
+                        None,
+                        message.clone(),
+                    );
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(CommandResponse {
+                            ok: true,
+                            command_id,
+                            message,
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(err) => {
+                    state.record_audit(
+                        actor,
+                        id,
+                        "wake".to_string(),
+                        None,
+                        Some(false),
+                        err.clone(),
+                    );
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": err })),
+                    )
+                        .into_response()
+                }
             }
         }
         action => {
             let command_id = state.next_command_id();
+            let action_label = format!("{action:?}").to_ascii_lowercase();
             let frame = ServerFrame::PowerCommand {
                 command_id: command_id.clone(),
                 action,
             };
             match state.send_frame(&id, &frame).await {
-                Ok(()) => (
-                    StatusCode::ACCEPTED,
-                    Json(CommandResponse {
-                        ok: true,
-                        command_id,
-                        message: format!("dispatched {action:?} to {id}"),
-                    }),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({ "ok": false, "error": err })),
-                )
-                    .into_response(),
+                Ok(()) => {
+                    let msg = format!("dispatched {action:?} to {id}");
+                    state.record_audit(
+                        actor,
+                        id,
+                        action_label,
+                        Some(command_id.clone()),
+                        None,
+                        msg.clone(),
+                    );
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(CommandResponse {
+                            ok: true,
+                            command_id,
+                            message: msg,
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(err) => {
+                    state.record_audit(actor, id, action_label, None, Some(false), err.clone());
+                    (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({ "ok": false, "error": err })),
+                    )
+                        .into_response()
+                }
             }
         }
     }
@@ -412,22 +541,44 @@ pub async fn download_agent_by_arch(
 pub async fn trigger_update(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
+    let actor = extract_actor(&state, &headers);
     match state.dispatch_manual_update(&id).await {
-        Ok((command_id, message)) => (
-            StatusCode::ACCEPTED,
-            Json(CommandResponse {
-                ok: true,
-                command_id,
-                message,
-            }),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+        Ok((command_id, message)) => {
+            state.record_audit(
+                actor,
+                id,
+                "self_update".to_string(),
+                Some(command_id.clone()),
+                None,
+                message.clone(),
+            );
+            (
+                StatusCode::ACCEPTED,
+                Json(CommandResponse {
+                    ok: true,
+                    command_id,
+                    message,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            state.record_audit(
+                actor,
+                id,
+                "self_update".to_string(),
+                None,
+                Some(false),
+                err.clone(),
+            );
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -550,8 +701,14 @@ mod tests {
             public_url: None,
             step_ca_url: Some("https://ca.example.com".to_string()),
             device_domain: Some("devices.example.com".to_string()),
+            allowed_issuer: None,
+            auth_header_name: None,
+            canary_soak_secs: 300,
             tls_enabled: true,
             seed_demo: false,
+            db: None,
+            initial_devices: None,
+            initial_revoked: None,
         })
     }
 
@@ -640,7 +797,15 @@ mod tests {
                     }),
                     timestamp: now_unix_secs(),
                 },
-                Some("node-test.devices.example.com"),
+                Some(&crate::tls::PeerIdentity {
+                    cn: Some("node-test.devices.example.com".into()),
+                    subject: "node-test.devices.example.com".into(),
+                    serial_hex: Some("aa:bb".into()),
+                    issuer: Some("Test CA".into()),
+                    not_after: None,
+                    dns_sans: vec![],
+                    client_auth_eku: true,
+                }),
             )
             .unwrap();
 
@@ -655,6 +820,7 @@ mod tests {
                 pin_lng: Some(0.0),
                 pin_label: None,
                 clear_pin: false,
+                canary: None,
             }),
         )
         .await;
@@ -671,6 +837,7 @@ mod tests {
                 pin_lng: Some(-3.7038),
                 pin_label: Some("Home".into()),
                 clear_pin: false,
+                canary: Some(true),
             }),
         )
         .await;
@@ -678,6 +845,7 @@ mod tests {
         let dev = state.get_device("dev-test01").unwrap();
         assert_eq!(dev.name, "Rack Server");
         assert!(dev.pinned_location.is_some());
+        assert!(dev.canary);
 
         // mTLS ownership binding blocks cross-device hijacking while allowing same-subject renewal
         assert!(

@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Strict per-frame NDJSON line cap (64 KiB) checked before extending buffers.
 const MAX_AGENT_FRAME_BYTES: usize = 64 * 1024;
@@ -39,18 +39,27 @@ pub async fn handle_agent_stream(State(state): State<Arc<AppState>>, req: Reques
     let peer_identity = req.extensions().get::<PeerIdentity>().cloned();
 
     // When mTLS is active, derive the authoritative device_id directly from the verified
-    // client certificate CN (and enforce the configured device_domain suffix). Never trust
-    // client-supplied headers or payload device_ids to claim identity on an mTLS listener.
+    // client certificate CN (and enforce device_domain, allowed_issuer, and revocation).
     let initial_device_id = if let Some(ref peer) = peer_identity {
-        let dev_id =
-            match crate::tls::authorize_peer_device_id(peer, state.device_domain.as_deref()) {
-                Ok(id) => id,
-                Err(msg) => {
-                    eprintln!("[control-api] rejected mTLS stream: {msg}");
-                    return (StatusCode::FORBIDDEN, "client certificate not authorized")
-                        .into_response();
-                }
-            };
+        if state.is_peer_revoked(peer) {
+            eprintln!(
+                "[control-api] rejected revoked mTLS certificate '{}'",
+                peer.subject
+            );
+            return (StatusCode::FORBIDDEN, "client certificate revoked").into_response();
+        }
+        let dev_id = match crate::tls::authorize_peer_device_id(
+            peer,
+            state.device_domain.as_deref(),
+            state.allowed_issuer.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(msg) => {
+                eprintln!("[control-api] rejected mTLS stream: {msg}");
+                return (StatusCode::FORBIDDEN, "client certificate not authorized")
+                    .into_response();
+            }
+        };
         if let Err(msg) = state.claim_device_ownership(&dev_id, &peer.subject) {
             eprintln!("[control-api] rejected stream: {msg}");
             return (StatusCode::FORBIDDEN, "certificate subject mismatch").into_response();
@@ -76,6 +85,8 @@ pub async fn handle_agent_stream(State(state): State<Arc<AppState>>, req: Reques
 
     let conn_id = state.next_seq_id();
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(32);
+    let (kick_tx, mut kick_rx) = oneshot::channel::<()>();
+    let mut kick_tx_opt = Some(kick_tx);
 
     // Send immediate Ack frame so HTTP response headers + first chunk flush right away.
     if let Ok(mut ack) = serde_json::to_vec(&ServerFrame::Ack {
@@ -85,8 +96,10 @@ pub async fn handle_agent_stream(State(state): State<Arc<AppState>>, req: Reques
         let _ = out_tx.try_send(Bytes::from(ack));
     }
 
-    if let Some(ref dev_id) = initial_device_id {
-        state.register_connection(dev_id, conn_id, out_tx.clone());
+    if let Some(ref dev_id) = initial_device_id
+        && let Some(ktx) = kick_tx_opt.take()
+    {
+        state.register_connection(dev_id, conn_id, out_tx.clone(), ktx);
     }
 
     let mut body_stream = req.into_body().into_data_stream();
@@ -104,6 +117,10 @@ pub async fn handle_agent_stream(State(state): State<Arc<AppState>>, req: Reques
 
         'stream: loop {
             tokio::select! {
+                _ = &mut kick_rx => {
+                    eprintln!("[control-api] kicking stream (dev={active_device_id:?}): superseded or revoked");
+                    break 'stream;
+                }
                 maybe_chunk = body_stream.next() => {
                     match maybe_chunk {
                         Some(Ok(chunk)) => {
@@ -130,6 +147,7 @@ pub async fn handle_agent_stream(State(state): State<Arc<AppState>>, req: Reques
                                                 &state_reader,
                                                 conn_id,
                                                 &out_tx_reader,
+                                                &mut kick_tx_opt,
                                                 &mut active_device_id,
                                                 peer_identity.as_ref(),
                                             ) {
@@ -216,6 +234,7 @@ fn bind_or_verify_device_id(
     state: &Arc<AppState>,
     conn_id: u64,
     out_tx: &mpsc::Sender<Bytes>,
+    kick_tx_opt: &mut Option<oneshot::Sender<()>>,
     active_device_id: &mut Option<String>,
     peer_identity: Option<&PeerIdentity>,
 ) -> bool {
@@ -241,7 +260,9 @@ fn bind_or_verify_device_id(
         return false;
     }
 
-    state.register_connection(claimed_id, conn_id, out_tx.clone());
+    if let Some(ktx) = kick_tx_opt.take() {
+        state.register_connection(claimed_id, conn_id, out_tx.clone(), ktx);
+    }
     *active_device_id = Some(claimed_id.to_string());
     true
 }
@@ -251,10 +272,10 @@ fn process_agent_frame(
     state: &Arc<AppState>,
     conn_id: u64,
     out_tx: &mpsc::Sender<Bytes>,
+    kick_tx_opt: &mut Option<oneshot::Sender<()>>,
     active_device_id: &mut Option<String>,
     peer_identity: Option<&PeerIdentity>,
 ) -> bool {
-    let cert_subject = peer_identity.map(|p| p.subject.as_str());
     match frame {
         AgentFrame::Hello(mut payload) => {
             // On mTLS streams, the verified certificate CN is authoritative for device_id.
@@ -271,6 +292,7 @@ fn process_agent_frame(
                     state,
                     conn_id,
                     out_tx,
+                    kick_tx_opt,
                     active_device_id,
                     peer_identity,
                 ) {
@@ -290,7 +312,7 @@ fn process_agent_frame(
             );
             let arch = payload.arch.clone();
             let agent_sha = payload.binary_sha256.clone();
-            if let Err(e) = state.upsert_telemetry(payload, cert_subject) {
+            if let Err(e) = state.upsert_telemetry(payload, peer_identity) {
                 eprintln!("[control-api] rejected hello from {dev_id}: {e}");
                 return false;
             }
@@ -317,6 +339,7 @@ fn process_agent_frame(
                     state,
                     conn_id,
                     out_tx,
+                    kick_tx_opt,
                     active_device_id,
                     peer_identity,
                 ) {
@@ -324,7 +347,7 @@ fn process_agent_frame(
                 }
                 id
             };
-            if let Err(e) = state.upsert_telemetry(payload, cert_subject) {
+            if let Err(e) = state.upsert_telemetry(payload, peer_identity) {
                 eprintln!("[control-api] rejected telemetry from {dev_id}: {e}");
                 return false;
             }

@@ -1,10 +1,13 @@
+use crate::db::Db;
+use crate::tls::PeerIdentity;
 use bytes::Bytes;
 use control_shared::{
-    AgentFootprint, BatteryInfo, BatteryStatus, ConnectionKind, DeviceKind, DeviceRecord,
-    LocationInfo, LocationSource, NetworkInfo, ServerFrame, Sha256, TelemetryPayload, UiEvent,
-    build_wol_packet, is_valid_coords, is_valid_device_id, parse_mac,
+    AgentFootprint, AuditEntry, BatteryInfo, BatteryStatus, ConnectionKind, DeviceKind,
+    DeviceRecord, LocationInfo, LocationSource, NetworkInfo, RevokedCert, ServerFrame, Sha256,
+    TelemetryPayload, TelemetrySample, UiEvent, build_wol_packet, is_valid_coords,
+    is_valid_device_id, parse_mac,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -12,10 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Hard ceiling on tracked devices to bound memory even if an enrolled client misbehaves.
 pub const MAX_DEVICES: usize = 512;
+const MAX_MEM_HISTORY_PER_DEVICE: usize = 1440; // 24h at 1 sample/min
+const MAX_MEM_AUDIT_ENTRIES: usize = 500;
+const SAMPLE_INTERVAL_SECS: u64 = 60;
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -27,6 +33,7 @@ pub fn now_unix_secs() -> u64 {
 pub struct AgentConn {
     pub conn_id: u64,
     pub tx: mpsc::Sender<Bytes>,
+    pub kick_tx: Option<oneshot::Sender<()>>,
 }
 
 pub struct AgentBinaryInfo {
@@ -39,6 +46,8 @@ pub struct AgentBinaryInfo {
 pub struct AppState {
     pub started_at: Instant,
     store_path: PathBuf,
+    revoked_path: PathBuf,
+    db: Option<Arc<Db>>,
     pub binaries_dir: Option<PathBuf>,
     /// Cached `arch -> AgentBinaryInfo` scanned from `binaries_dir` at startup.
     pub agent_binaries: HashMap<String, AgentBinaryInfo>,
@@ -46,12 +55,24 @@ pub struct AppState {
     pub public_url: Option<String>,
     pub step_ca_url: Option<String>,
     pub device_domain: Option<String>,
+    pub allowed_issuer: Option<String>,
+    pub auth_header_name: Option<String>,
     pub tls_enabled: bool,
+    canary_soak: Duration,
     devices: RwLock<HashMap<String, DeviceRecord>>,
     connections: RwLock<HashMap<String, AgentConn>>,
     /// Maps `device_id -> mTLS certificate subject` (persisted via `DeviceRecord.cert_subject`).
     cert_owners: RwLock<HashMap<String, String>>,
+    /// Persisted certificate revocation set keyed by subject (and checked by serial too).
+    revoked: RwLock<HashMap<String, RevokedCert>>,
+    /// In-memory telemetry history ring buffer (mirrored to Postgres when enabled).
+    history: RwLock<HashMap<String, VecDeque<TelemetrySample>>>,
+    last_sample_ts: RwLock<HashMap<String, u64>>,
+    /// In-memory audit log ring buffer (mirrored to Postgres when enabled).
+    audit: RwLock<VecDeque<AuditEntry>>,
     last_update_push: RwLock<HashMap<String, Instant>>,
+    /// Tracks `(arch, sha256) -> Instant` when a canary first came online running `sha256`.
+    canary_soak_started: RwLock<HashMap<(String, String), Instant>>,
     /// Pre-serialized SSE lines (`data: {...}\n\n`) shared zero-copy across all connected browsers.
     pub ui_tx: broadcast::Sender<Bytes>,
     dirty: AtomicBool,
@@ -65,29 +86,40 @@ pub struct AppConfigMeta {
     pub public_url: Option<String>,
     pub step_ca_url: Option<String>,
     pub device_domain: Option<String>,
+    pub allowed_issuer: Option<String>,
+    pub auth_header_name: Option<String>,
+    pub canary_soak_secs: u64,
     pub tls_enabled: bool,
     pub seed_demo: bool,
+    pub db: Option<Arc<Db>>,
+    pub initial_devices: Option<Vec<DeviceRecord>>,
+    pub initial_revoked: Option<Vec<RevokedCert>>,
 }
 
 impl AppState {
     pub fn new(meta: AppConfigMeta) -> Arc<Self> {
         let _ = fs::create_dir_all(&meta.data_dir);
         let store_path = meta.data_dir.join("devices.json");
+        let revoked_path = meta.data_dir.join("revoked.json");
 
-        let mut loaded: HashMap<String, DeviceRecord> = fs::read_to_string(&store_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<DeviceRecord>>(&s).ok())
-            .map(|list| {
-                list.into_iter()
-                    .take(MAX_DEVICES)
-                    .map(|mut d| {
-                        // On fresh API boot, all persisted devices start offline until their agent reconnects.
-                        d.online = false;
-                        (d.id.clone(), d)
-                    })
-                    .collect()
+        let device_list: Vec<DeviceRecord> = if let Some(from_db) = meta.initial_devices {
+            from_db
+        } else {
+            fs::read_to_string(&store_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<DeviceRecord>>(&s).ok())
+                .unwrap_or_default()
+        };
+
+        let mut loaded: HashMap<String, DeviceRecord> = device_list
+            .into_iter()
+            .take(MAX_DEVICES)
+            .map(|mut d| {
+                // On fresh API boot, all persisted devices start offline until their agent reconnects.
+                d.online = false;
+                (d.id.clone(), d)
             })
-            .unwrap_or_default();
+            .collect();
 
         if meta.seed_demo && loaded.is_empty() {
             for dev in demo_devices() {
@@ -95,11 +127,27 @@ impl AppState {
             }
         }
 
-        // Restore persisted mTLS ownership from devices.json so restarts never reopen a hijack window.
+        let revoked_list: Vec<RevokedCert> = if let Some(from_db) = meta.initial_revoked {
+            from_db
+        } else {
+            fs::read_to_string(&revoked_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<RevokedCert>>(&s).ok())
+                .unwrap_or_default()
+        };
+        let loaded_revoked: HashMap<String, RevokedCert> = revoked_list
+            .into_iter()
+            .map(|r| (r.subject.clone(), r))
+            .collect();
+
+        // Restore persisted mTLS ownership from devices so restarts never reopen a hijack window.
         let mut loaded_owners: HashMap<String, String> = HashMap::new();
-        for dev in loaded.values() {
+        for dev in loaded.values_mut() {
             if let Some(ref subj) = dev.cert_subject {
                 loaded_owners.insert(dev.id.clone(), subj.clone());
+                if loaded_revoked.contains_key(subj) {
+                    dev.revoked = true;
+                }
             }
         }
 
@@ -122,17 +170,27 @@ impl AppState {
         let state = Arc::new(Self {
             started_at: Instant::now(),
             store_path,
+            revoked_path,
+            db: meta.db,
             binaries_dir: meta.binaries_dir,
             agent_binaries,
             agent_url: meta.agent_url,
             public_url: meta.public_url,
             step_ca_url: meta.step_ca_url,
             device_domain: meta.device_domain,
+            allowed_issuer: meta.allowed_issuer,
+            auth_header_name: meta.auth_header_name,
             tls_enabled: meta.tls_enabled,
+            canary_soak: Duration::from_secs(meta.canary_soak_secs),
             devices: RwLock::new(loaded),
             connections: RwLock::new(HashMap::new()),
             cert_owners: RwLock::new(loaded_owners),
+            revoked: RwLock::new(loaded_revoked),
+            history: RwLock::new(HashMap::new()),
+            last_sample_ts: RwLock::new(HashMap::new()),
+            audit: RwLock::new(VecDeque::with_capacity(64)),
             last_update_push: RwLock::new(HashMap::new()),
+            canary_soak_started: RwLock::new(HashMap::new()),
             ui_tx,
             dirty: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -140,6 +198,14 @@ impl AppState {
 
         state.flush_now();
         state
+    }
+
+    pub fn has_db(&self) -> bool {
+        self.db.is_some()
+    }
+
+    pub fn db(&self) -> Option<Arc<Db>> {
+        self.db.clone()
     }
 
     pub fn next_seq_id(&self) -> u64 {
@@ -173,6 +239,22 @@ impl AppState {
         self.connections.read().unwrap().len()
     }
 
+    /// Check whether a verified mTLS peer certificate (subject or serial) is revoked.
+    pub fn is_peer_revoked(&self, peer: &PeerIdentity) -> bool {
+        let guard = self.revoked.read().unwrap();
+        if guard.contains_key(&peer.subject) {
+            return true;
+        }
+        if let Some(ref ser) = peer.serial_hex
+            && guard
+                .values()
+                .any(|r| r.serial.as_deref() == Some(ser.as_str()))
+        {
+            return true;
+        }
+        false
+    }
+
     /// Check & record mTLS certificate subject ownership for a `device_id`.
     /// Prevents one enrolled device certificate from spoofing or hijacking another device's ID.
     pub fn claim_device_ownership(
@@ -193,17 +275,31 @@ impl AppState {
         Ok(())
     }
 
-    pub fn register_connection(&self, device_id: &str, conn_id: u64, tx: mpsc::Sender<Bytes>) {
-        self.connections
-            .write()
-            .unwrap()
-            .insert(device_id.to_string(), AgentConn { conn_id, tx });
+    pub fn register_connection(
+        &self,
+        device_id: &str,
+        conn_id: u64,
+        tx: mpsc::Sender<Bytes>,
+        kick_tx: oneshot::Sender<()>,
+    ) {
+        let mut conns = self.connections.write().unwrap();
+        if let Some(mut old) = conns.insert(
+            device_id.to_string(),
+            AgentConn {
+                conn_id,
+                tx,
+                kick_tx: Some(kick_tx),
+            },
+        ) && let Some(k) = old.kick_tx.take()
+        {
+            let _ = k.send(());
+        }
     }
 
     pub fn upsert_telemetry(
         &self,
         mut payload: TelemetryPayload,
-        cert_subject: Option<&str>,
+        peer: Option<&PeerIdentity>,
     ) -> Result<DeviceRecord, String> {
         if !is_valid_device_id(&payload.device_id) {
             return Err("invalid device_id".to_string());
@@ -214,7 +310,7 @@ impl AppState {
         let update_available =
             self.has_newer_binary(&payload.arch, payload.binary_sha256.as_deref());
 
-        let (record, owner_changed) = {
+        let (record, owner_changed, is_canary) = {
             let mut guard = self.devices.write().unwrap();
             if !guard.contains_key(&payload.device_id) && guard.len() >= MAX_DEVICES {
                 return Err(format!("device limit ({MAX_DEVICES}) reached"));
@@ -224,7 +320,12 @@ impl AppState {
                 .entry(payload.device_id.clone())
                 .or_insert_with(|| DeviceRecord {
                     id: payload.device_id.clone(),
-                    cert_subject: cert_subject.map(ToOwned::to_owned),
+                    cert_subject: peer.map(|p| p.subject.clone()),
+                    cert_serial: peer.and_then(|p| p.serial_hex.clone()),
+                    cert_issuer: peer.and_then(|p| p.issuer.clone()),
+                    cert_not_after: peer.and_then(|p| p.not_after),
+                    revoked: false,
+                    canary: false,
                     name: payload.hostname.clone(),
                     hostname: payload.hostname.clone(),
                     kind: payload.default_kind,
@@ -244,11 +345,20 @@ impl AppState {
                     footprint: payload.footprint.clone(),
                 });
 
-            if let Some(subj) = cert_subject
-                && entry.cert_subject.as_deref() != Some(subj)
-            {
-                entry.cert_subject = Some(subj.to_string());
-                owner_changed = true;
+            if let Some(p) = peer {
+                if entry.cert_subject.as_deref() != Some(p.subject.as_str()) {
+                    entry.cert_subject = Some(p.subject.clone());
+                    owner_changed = true;
+                }
+                if p.serial_hex.is_some() {
+                    entry.cert_serial = p.serial_hex.clone();
+                }
+                if p.issuer.is_some() {
+                    entry.cert_issuer = p.issuer.clone();
+                }
+                if p.not_after.is_some() {
+                    entry.cert_not_after = p.not_after;
+                }
             }
             entry.hostname = payload.hostname;
             entry.os = payload.os;
@@ -276,18 +386,253 @@ impl AppState {
             if payload.footprint.is_some() {
                 entry.footprint = payload.footprint;
             }
-            (entry.clone(), owner_changed)
+            (entry.clone(), owner_changed, entry.canary)
         };
+
+        // Track canary soak start when a canary device runs the latest server binary
+        if is_canary
+            && let Some(ref sha) = record.binary_sha256
+            && let Some(info) = self.agent_binaries.get(&record.arch)
+            && sha.eq_ignore_ascii_case(&info.sha256)
+        {
+            let mut soak = self.canary_soak_started.write().unwrap();
+            soak.entry((record.arch.clone(), info.sha256.clone()))
+                .or_insert_with(Instant::now);
+        }
+
+        // Record throttled time-series telemetry sample (max 1/min per device)
+        self.maybe_record_sample(&record, now);
 
         if owner_changed {
             self.flush_now();
         } else {
             self.mark_dirty();
         }
+        self.persist_device_async(&record);
         self.broadcast_ui(&UiEvent::DeviceUpdated {
             device: Box::new(record.clone()),
         });
         Ok(record)
+    }
+
+    fn maybe_record_sample(&self, dev: &DeviceRecord, now: u64) {
+        let should_sample = {
+            let mut last = self.last_sample_ts.write().unwrap();
+            let prev = last.get(&dev.id).copied().unwrap_or(0);
+            if now.saturating_sub(prev) >= SAMPLE_INTERVAL_SECS {
+                last.insert(dev.id.clone(), now);
+                true
+            } else {
+                false
+            }
+        };
+        if !should_sample {
+            return;
+        }
+        let loc = dev.effective_location();
+        let sample = TelemetrySample {
+            ts: now,
+            cpu_percent: dev.footprint.as_ref().and_then(|f| f.cpu_percent),
+            temp_celsius: dev.footprint.as_ref().and_then(|f| f.temp_celsius),
+            mem_used_mib: dev.footprint.as_ref().and_then(|f| f.mem_used_mib),
+            mem_total_mib: dev.footprint.as_ref().and_then(|f| f.mem_total_mib),
+            battery_percent: dev.battery.as_ref().map(|b| b.percent),
+            rss_kib: dev.footprint.as_ref().map(|f| f.rss_kib),
+            lat: loc.map(|l| l.lat),
+            lng: loc.map(|l| l.lng),
+        };
+        {
+            let mut hist = self.history.write().unwrap();
+            let q = hist
+                .entry(dev.id.clone())
+                .or_insert_with(|| VecDeque::with_capacity(64));
+            if q.len() >= MAX_MEM_HISTORY_PER_DEVICE {
+                q.pop_front();
+            }
+            q.push_back(sample.clone());
+        }
+        if let Some(db) = self.db.clone() {
+            let dev_id = dev.id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = db.insert_telemetry_sample(&dev_id, &sample).await {
+                    eprintln!("[control-api] db sample insert error: {e}");
+                }
+            });
+        }
+    }
+
+    pub async fn get_history(&self, device_id: &str, hours: u64) -> Vec<TelemetrySample> {
+        let hours = hours.clamp(1, 168);
+        let since = now_unix_secs().saturating_sub(hours * 3600);
+        if let Some(ref db) = self.db
+            && let Ok(rows) = db.query_history(device_id, since, 2000).await
+        {
+            return rows;
+        }
+        let hist = self.history.read().unwrap();
+        hist.get(device_id)
+            .map(|q| q.iter().filter(|s| s.ts >= since).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn record_audit(
+        &self,
+        actor: String,
+        device_id: String,
+        action: String,
+        command_id: Option<String>,
+        ok: Option<bool>,
+        message: String,
+    ) {
+        let entry = AuditEntry {
+            id: self.next_seq_id(),
+            ts: now_unix_secs(),
+            actor: clamp_str(&actor, 64),
+            device_id: clamp_str(&device_id, 64),
+            action: clamp_str(&action, 48),
+            command_id,
+            ok,
+            message: clamp_str(&message, 256),
+        };
+        {
+            let mut log = self.audit.write().unwrap();
+            if log.len() >= MAX_MEM_AUDIT_ENTRIES {
+                log.pop_back();
+            }
+            log.push_front(entry.clone());
+        }
+        if let Some(db) = self.db.clone() {
+            tokio::spawn(async move {
+                if let Err(e) = db.insert_audit(&entry).await {
+                    eprintln!("[control-api] db audit insert error: {e}");
+                }
+            });
+        }
+    }
+
+    pub async fn get_audit(&self, device_id: Option<&str>, limit: usize) -> Vec<AuditEntry> {
+        let limit = limit.clamp(1, 200);
+        if let Some(ref db) = self.db
+            && let Ok(rows) = db.query_audit(device_id, limit as i64).await
+        {
+            return rows;
+        }
+        let log = self.audit.read().unwrap();
+        log.iter()
+            .filter(|e| device_id.is_none_or(|d| e.device_id == d))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// Revoke a device's mTLS certificate immediately: persists the revocation, marks the device
+    /// revoked, and kicks any live agent stream within milliseconds.
+    pub fn revoke_device(
+        &self,
+        device_id: &str,
+        actor: &str,
+        reason: Option<String>,
+    ) -> Result<DeviceRecord, String> {
+        let (updated, rev) = {
+            let mut guard = self.devices.write().unwrap();
+            let dev = guard
+                .get_mut(device_id)
+                .ok_or_else(|| format!("device '{device_id}' not found"))?;
+            let subject = dev
+                .cert_subject
+                .clone()
+                .ok_or_else(|| format!("device '{device_id}' has no mTLS certificate to revoke"))?;
+            dev.revoked = true;
+            dev.online = false;
+            let rev = RevokedCert {
+                subject,
+                serial: dev.cert_serial.clone(),
+                revoked_by: actor.to_string(),
+                revoked_at: now_unix_secs(),
+                reason: reason.map(|r| clamp_str(&r, 128)).filter(|s| !s.is_empty()),
+            };
+            (dev.clone(), rev)
+        };
+
+        self.revoked
+            .write()
+            .unwrap()
+            .insert(rev.subject.clone(), rev.clone());
+
+        // Immediately disconnect any live agent stream for this device
+        if let Some(mut conn) = self.connections.write().unwrap().remove(device_id)
+            && let Some(kick) = conn.kick_tx.take()
+        {
+            let _ = kick.send(());
+        }
+
+        self.flush_now();
+        self.persist_device_async(&updated);
+        if let Some(db) = self.db.clone() {
+            let rev_db = rev.clone();
+            tokio::spawn(async move {
+                if let Err(e) = db.upsert_revoked(&rev_db).await {
+                    eprintln!("[control-api] db revoke insert error: {e}");
+                }
+            });
+        }
+        self.record_audit(
+            actor.to_string(),
+            device_id.to_string(),
+            "revoke_cert".to_string(),
+            None,
+            Some(true),
+            format!(
+                "revoked certificate '{}'{}",
+                rev.subject,
+                rev.reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
+            ),
+        );
+        self.broadcast_ui(&UiEvent::DeviceUpdated {
+            device: Box::new(updated.clone()),
+        });
+        Ok(updated)
+    }
+
+    pub fn unrevoke_device(&self, device_id: &str, actor: &str) -> Result<DeviceRecord, String> {
+        let (updated, subject) = {
+            let mut guard = self.devices.write().unwrap();
+            let dev = guard
+                .get_mut(device_id)
+                .ok_or_else(|| format!("device '{device_id}' not found"))?;
+            let subject = dev.cert_subject.clone().unwrap_or_default();
+            dev.revoked = false;
+            (dev.clone(), subject)
+        };
+
+        if !subject.is_empty() {
+            self.revoked.write().unwrap().remove(&subject);
+            if let Some(db) = self.db.clone() {
+                let subj = subject.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = db.remove_revoked(&subj).await {
+                        eprintln!("[control-api] db unrevoke error: {e}");
+                    }
+                });
+            }
+        }
+        self.flush_now();
+        self.persist_device_async(&updated);
+        self.record_audit(
+            actor.to_string(),
+            device_id.to_string(),
+            "unrevoke_cert".to_string(),
+            None,
+            Some(true),
+            format!("restored certificate '{subject}'"),
+        );
+        self.broadcast_ui(&UiEvent::DeviceUpdated {
+            device: Box::new(updated.clone()),
+        });
+        Ok(updated)
     }
 
     pub fn has_newer_binary(&self, arch: &str, agent_sha256: Option<&str>) -> bool {
@@ -303,7 +648,45 @@ impl AppState {
         }
     }
 
-    /// Build a `ServerFrame::SelfUpdate` if a newer *signed* binary exists for `arch` and cooldown elapsed.
+    /// Check whether a signed update for `arch` is eligible for automatic rollout to `device_id`.
+    /// When at least one device of `arch` is marked `canary: true`, non-canary devices wait until
+    /// an online canary has soaked on `server_sha` for `self.canary_soak`.
+    fn is_ota_promoted_for_device(&self, device_id: &str, arch: &str, server_sha: &str) -> bool {
+        let devices = self.devices.read().unwrap();
+        let mut has_canary_for_arch = false;
+        let mut device_is_canary = false;
+        let mut canary_healthy_on_new = false;
+
+        for dev in devices.values() {
+            if dev.arch == arch && dev.canary && !dev.revoked {
+                has_canary_for_arch = true;
+                if dev.id == device_id {
+                    device_is_canary = true;
+                }
+                if dev.online
+                    && dev
+                        .binary_sha256
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(server_sha))
+                {
+                    canary_healthy_on_new = true;
+                }
+            }
+        }
+
+        if !has_canary_for_arch || device_is_canary {
+            return true;
+        }
+        if !canary_healthy_on_new {
+            return false;
+        }
+        let soak = self.canary_soak_started.read().unwrap();
+        soak.get(&(arch.to_string(), server_sha.to_string()))
+            .is_some_and(|t| t.elapsed() >= self.canary_soak)
+    }
+
+    /// Build a `ServerFrame::SelfUpdate` if a newer *signed* binary exists for `arch`,
+    /// canary soak (if any canaries exist) has passed, and cooldown elapsed.
     pub fn maybe_build_auto_update(
         &self,
         device_id: &str,
@@ -313,6 +696,9 @@ impl AppState {
         let info = self.agent_binaries.get(arch)?;
         let sig = info.signature.as_ref()?;
         if agent_sha256.is_some_and(|s| s.eq_ignore_ascii_case(&info.sha256)) {
+            return None;
+        }
+        if !self.is_ota_promoted_for_device(device_id, arch, &info.sha256) {
             return None;
         }
         {
@@ -385,6 +771,7 @@ impl AppState {
             }
         };
         if let Some(device) = updated {
+            self.maybe_record_sample(&device, now);
             self.broadcast_ui(&UiEvent::DeviceUpdated {
                 device: Box::new(device),
             });
@@ -414,6 +801,7 @@ impl AppState {
 
         if let Some(device) = updated {
             self.mark_dirty();
+            self.persist_device_async(&device);
             self.broadcast_ui(&UiEvent::DeviceUpdated {
                 device: Box::new(device),
             });
@@ -426,6 +814,7 @@ impl AppState {
         name: Option<String>,
         kind: Option<DeviceKind>,
         pinned_location: Option<Option<LocationInfo>>,
+        canary: Option<bool>,
     ) -> Option<DeviceRecord> {
         let updated = {
             let mut guard = self.devices.write().unwrap();
@@ -442,23 +831,49 @@ impl AppState {
             if let Some(pin_opt) = pinned_location {
                 dev.pinned_location = pin_opt;
             }
+            if let Some(c) = canary {
+                dev.canary = c;
+            }
             dev.clone()
         };
 
         self.flush_now();
+        self.persist_device_async(&updated);
         self.broadcast_ui(&UiEvent::DeviceUpdated {
             device: Box::new(updated.clone()),
         });
         Some(updated)
     }
 
-    pub fn delete_device(&self, device_id: &str) -> bool {
-        self.connections.write().unwrap().remove(device_id);
+    pub fn delete_device(&self, device_id: &str, actor: &str) -> bool {
+        if let Some(mut conn) = self.connections.write().unwrap().remove(device_id)
+            && let Some(kick) = conn.kick_tx.take()
+        {
+            let _ = kick.send(());
+        }
         self.cert_owners.write().unwrap().remove(device_id);
         self.last_update_push.write().unwrap().remove(device_id);
+        self.history.write().unwrap().remove(device_id);
+        self.last_sample_ts.write().unwrap().remove(device_id);
         let existed = self.devices.write().unwrap().remove(device_id).is_some();
         if existed {
             self.flush_now();
+            if let Some(db) = self.db.clone() {
+                let id = device_id.to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = db.delete_device(&id).await {
+                        eprintln!("[control-api] db delete error: {e}");
+                    }
+                });
+            }
+            self.record_audit(
+                actor.to_string(),
+                device_id.to_string(),
+                "delete_device".to_string(),
+                None,
+                Some(true),
+                "removed device record".to_string(),
+            );
             self.broadcast_ui(&UiEvent::DeviceRemoved {
                 device_id: device_id.to_string(),
             });
@@ -488,12 +903,43 @@ impl AppState {
         ok: bool,
         message: String,
     ) {
+        let clamped = clamp_str(&message, 256);
+        {
+            let mut log = self.audit.write().unwrap();
+            if let Some(ent) = log
+                .iter_mut()
+                .find(|e| e.command_id.as_deref() == Some(command_id.as_str()))
+            {
+                ent.ok = Some(ok);
+                ent.message = clamped.clone();
+            }
+        }
+        if let Some(db) = self.db.clone() {
+            let cid = command_id.clone();
+            let msg = clamped.clone();
+            tokio::spawn(async move {
+                if let Err(e) = db.update_audit_ack(&cid, ok, &msg).await {
+                    eprintln!("[control-api] db audit ack error: {e}");
+                }
+            });
+        }
         self.broadcast_ui(&UiEvent::CommandAck {
             device_id,
             command_id,
             ok,
-            message: clamp_str(&message, 256),
+            message: clamped,
         });
+    }
+
+    fn persist_device_async(&self, dev: &DeviceRecord) {
+        if let Some(db) = self.db.clone() {
+            let dev_clone = dev.clone();
+            tokio::spawn(async move {
+                if let Err(e) = db.upsert_device(&dev_clone).await {
+                    eprintln!("[control-api] db upsert device error: {e}");
+                }
+            });
+        }
     }
 
     /// Serialize a UI event once into an SSE frame and fan out zero-copy `Bytes` to all subscribers.
@@ -575,7 +1021,6 @@ impl AppState {
             return Some((pref.to_string(), name));
         }
 
-        // Score online peers: +10 same subnet_prefix, +5 same Wi-Fi SSID, +1 any online peer
         let mut best: Option<(u8, String, String)> = None;
         for peer_id in conns.keys() {
             if peer_id == target_id {
@@ -619,13 +1064,22 @@ impl AppState {
     }
 
     fn write_store(&self) {
-        let list = self.list_devices();
-        let Ok(json) = serde_json::to_vec(&list) else {
+        if self.db.is_some() {
             return;
-        };
-        let tmp = self.store_path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &self.store_path);
+        }
+        let list = self.list_devices();
+        if let Ok(json) = serde_json::to_vec(&list) {
+            let tmp = self.store_path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &self.store_path);
+            }
+        }
+        let rev_list: Vec<RevokedCert> = self.revoked.read().unwrap().values().cloned().collect();
+        if let Ok(json) = serde_json::to_vec(&rev_list) {
+            let tmp = self.revoked_path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &self.revoked_path);
+            }
         }
     }
 }
@@ -768,6 +1222,11 @@ fn demo_devices() -> Vec<DeviceRecord> {
         DeviceRecord {
             id: "demo-workstation".to_string(),
             cert_subject: None,
+            cert_serial: None,
+            cert_issuer: None,
+            cert_not_after: None,
+            revoked: false,
+            canary: false,
             name: "Desk Rig".to_string(),
             hostname: "desk-rig".to_string(),
             kind: DeviceKind::Desktop,
@@ -815,6 +1274,11 @@ fn demo_devices() -> Vec<DeviceRecord> {
         DeviceRecord {
             id: "demo-thinkpad".to_string(),
             cert_subject: None,
+            cert_serial: None,
+            cert_issuer: None,
+            cert_not_after: None,
+            revoked: false,
+            canary: false,
             name: "ThinkPad X1".to_string(),
             hostname: "thinkpad-x1".to_string(),
             kind: DeviceKind::Laptop,
@@ -866,6 +1330,11 @@ fn demo_devices() -> Vec<DeviceRecord> {
         DeviceRecord {
             id: "demo-homelab".to_string(),
             cert_subject: None,
+            cert_serial: None,
+            cert_issuer: None,
+            cert_not_after: None,
+            revoked: false,
+            canary: true,
             name: "K3s Node 01".to_string(),
             hostname: "k3s-node-01".to_string(),
             kind: DeviceKind::Server,
@@ -917,8 +1386,49 @@ fn demo_devices() -> Vec<DeviceRecord> {
 mod tests {
     use super::*;
 
+    fn mk_peer(cn: &str, serial: &str) -> PeerIdentity {
+        PeerIdentity {
+            cn: Some(cn.into()),
+            subject: cn.into(),
+            serial_hex: Some(serial.into()),
+            issuer: Some("Homelab CA".into()),
+            not_after: Some(now_unix_secs() + 86400 * 30),
+            dns_sans: vec![cn.into()],
+            client_auth_eku: true,
+        }
+    }
+
+    fn mk_telemetry(id: &str, sha: Option<&str>) -> TelemetryPayload {
+        TelemetryPayload {
+            device_id: id.into(),
+            hostname: id.into(),
+            os: "Arch Linux".into(),
+            arch: "x86_64".into(),
+            agent_version: "0.1.0".into(),
+            binary_sha256: sha.map(ToOwned::to_owned),
+            kernel: None,
+            model: None,
+            default_kind: DeviceKind::Server,
+            network: None,
+            battery: None,
+            location: None,
+            footprint: Some(AgentFootprint {
+                rss_kib: 1700,
+                uptime_secs: 60,
+                load_avg_1m: Some(0.1),
+                cpu_percent: Some(12.0),
+                temp_celsius: Some(41.0),
+                mem_used_mib: Some(2048),
+                mem_total_mib: Some(8192),
+                disk_used_gib: Some(20.0),
+                disk_total_gib: Some(100.0),
+            }),
+            timestamp: now_unix_secs(),
+        }
+    }
+
     #[test]
-    fn cert_ownership_persists_across_restarts() {
+    fn cert_ownership_and_revocation_persist_across_restarts() {
         let dir = std::env::temp_dir().join(format!(
             "control-state-persist-{}-{}",
             std::process::id(),
@@ -933,44 +1443,96 @@ mod tests {
             public_url: None,
             step_ca_url: None,
             device_domain: Some("devices.example.com".into()),
+            allowed_issuer: None,
+            auth_header_name: None,
+            canary_soak_secs: 300,
             tls_enabled: true,
             seed_demo: false,
+            db: None,
+            initial_devices: None,
+            initial_revoked: None,
         };
 
+        let peer = mk_peer("node1.devices.example.com", "aa:11");
         let st1 = AppState::new(meta());
-        st1.claim_device_ownership("node1", "node1.devices.example.com")
+        st1.claim_device_ownership("node1", &peer.subject).unwrap();
+        st1.upsert_telemetry(mk_telemetry("node1", None), Some(&peer))
             .unwrap();
-        st1.upsert_telemetry(
-            TelemetryPayload {
-                device_id: "node1".into(),
-                hostname: "node1".into(),
-                os: "Arch Linux".into(),
-                arch: "x86_64".into(),
-                agent_version: "0.1.0".into(),
-                binary_sha256: None,
-                kernel: None,
-                model: None,
-                default_kind: DeviceKind::Server,
-                network: None,
-                battery: None,
-                location: None,
-                footprint: None,
-                timestamp: now_unix_secs(),
-            },
-            Some("node1.devices.example.com"),
-        )
-        .unwrap();
-        st1.flush_now();
+        st1.revoke_device("node1", "raulnid", Some("lost laptop".into()))
+            .unwrap();
 
         // Simulate full API pod restart: reload from the same data_dir
         let st2 = AppState::new(meta());
-        assert!(
-            st2.claim_device_ownership("node1", "node1.devices.example.com")
-                .is_ok()
-        );
+        assert!(st2.claim_device_ownership("node1", &peer.subject).is_ok());
         assert!(
             st2.claim_device_ownership("node1", "attacker.devices.example.com")
                 .is_err()
+        );
+        assert!(st2.is_peer_revoked(&peer));
+        assert!(st2.get_device("node1").unwrap().revoked);
+
+        // Unrevoke restores access
+        st2.unrevoke_device("node1", "raulnid").unwrap();
+        assert!(!st2.is_peer_revoked(&peer));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canary_blocks_fleet_rollout_until_soak_completes() {
+        let dir = std::env::temp_dir().join(format!(
+            "control-canary-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let bin_dir = dir.join("bins");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin_path = bin_dir.join("control-agent-linux-x86_64");
+        fs::write(&bin_path, b"fake-signed-binary").unwrap();
+        fs::write(format!("{}.sig", bin_path.display()), "a".repeat(128)).unwrap();
+
+        let st = AppState::new(AppConfigMeta {
+            data_dir: dir.clone(),
+            binaries_dir: Some(bin_dir),
+            agent_url: None,
+            public_url: None,
+            step_ca_url: None,
+            device_domain: None,
+            allowed_issuer: None,
+            auth_header_name: None,
+            canary_soak_secs: 0, // instant soak once canary runs new binary
+            tls_enabled: false,
+            seed_demo: false,
+            db: None,
+            initial_devices: None,
+            initial_revoked: None,
+        });
+
+        let new_sha = st.agent_binaries["x86_64"].sha256.clone();
+        st.upsert_telemetry(mk_telemetry("node1", Some("oldsha")), None)
+            .unwrap();
+        st.upsert_telemetry(mk_telemetry("node2", Some("oldsha")), None)
+            .unwrap();
+        st.update_device_metadata("node1", None, None, None, Some(true))
+            .unwrap();
+
+        // Canary gets the update, non-canary is held back while canary is still on oldsha
+        assert!(
+            st.maybe_build_auto_update("node1", "x86_64", Some("oldsha"))
+                .is_some()
+        );
+        assert!(
+            st.maybe_build_auto_update("node2", "x86_64", Some("oldsha"))
+                .is_none()
+        );
+
+        // Once canary checks in healthy on new_sha, fleet rollout unlocks!
+        st.upsert_telemetry(mk_telemetry("node1", Some(&new_sha)), None)
+            .unwrap();
+        assert!(
+            st.maybe_build_auto_update("node2", "x86_64", Some("oldsha"))
+                .is_some()
         );
 
         let _ = fs::remove_dir_all(&dir);

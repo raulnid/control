@@ -22,13 +22,21 @@ import {
   PowerOff,
   RotateCw,
   Shield,
+  ShieldCheck,
+  ShieldOff,
   Thermometer,
   Trash2,
   Wifi,
   X,
   Zap,
 } from "lucide-react";
-import type { DeviceKind, DeviceRecord, PowerAction } from "../types";
+import { fetchDeviceHistory } from "../api";
+import type {
+  DeviceKind,
+  DeviceRecord,
+  PowerAction,
+  TelemetrySample,
+} from "../types";
 import {
   DEVICE_KINDS,
   effectiveLocation,
@@ -57,6 +65,9 @@ interface DeviceInspectorProps {
   onPower: (id: string, action: PowerAction) => Promise<void>;
   onLocate: (id: string) => Promise<void>;
   onUpdateAgent: (id: string) => Promise<void>;
+  onToggleCanary: (id: string, next: boolean) => Promise<void>;
+  onRevoke: (id: string) => Promise<void>;
+  onUnrevoke: (id: string) => Promise<void>;
   onStartPin: (device: DeviceRecord) => void;
   onClearPin: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -75,6 +86,9 @@ export const DeviceInspector = memo(function DeviceInspector({
   onPower,
   onLocate,
   onUpdateAgent,
+  onToggleCanary,
+  onRevoke,
+  onUnrevoke,
   onStartPin,
   onClearPin,
   onDelete,
@@ -85,18 +99,27 @@ export const DeviceInspector = memo(function DeviceInspector({
   const [draftName, setDraftName] = useState("");
   const [iconMenuOpen, setIconMenuOpen] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<
-    PowerAction | "delete" | null
+    PowerAction | "delete" | "revoke" | null
   >(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [history, setHistory] = useState<TelemetrySample[]>([]);
 
   useEffect(() => {
     setEditingName(false);
     setIconMenuOpen(false);
     setPendingConfirm(null);
     setBusyAction(null);
+    setHistory([]);
     if (device) {
       setDraftName(device.name);
+      let active = true;
+      fetchDeviceHistory(device.id, 24).then((samples) => {
+        if (active) setHistory(samples);
+      });
+      return () => {
+        active = false;
+      };
     }
   }, [device?.id]);
 
@@ -167,6 +190,38 @@ export const DeviceInspector = memo(function DeviceInspector({
       setBusyAction(null);
     }
   }
+
+  async function triggerRevoke() {
+    if (!device) return;
+    setBusyAction("revoke");
+    setPendingConfirm(null);
+    try {
+      await onRevoke(device.id);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function triggerUnrevoke() {
+    if (!device) return;
+    setBusyAction("unrevoke");
+    try {
+      await onUnrevoke(device.id);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  const cpuSeries = history
+    .map((s) => s.cpu_percent)
+    .filter((v): v is number => v !== undefined);
+  const tempSeries = history
+    .map((s) => s.temp_celsius)
+    .filter((v): v is number => v !== undefined);
+  const certDaysLeft =
+    device.cert_not_after !== undefined
+      ? Math.floor((device.cert_not_after * 1000 - nowMs) / 86_400_000)
+      : null;
 
   function handleCopy(key: string, label: string, value: string) {
     onCopy(label, value);
@@ -414,7 +469,9 @@ export const DeviceInspector = memo(function DeviceInspector({
             )}
 
             <AnimatePresence>
-              {pendingConfirm && pendingConfirm !== "delete" && (
+              {pendingConfirm &&
+                pendingConfirm !== "delete" &&
+                pendingConfirm !== "revoke" && (
                 <motion.div
                   initial={{ opacity: 0, height: 0, y: -4 }}
                   animate={{ opacity: 1, height: "auto", y: 0 }}
@@ -567,6 +624,29 @@ export const DeviceInspector = memo(function DeviceInspector({
                       value={`${device.footprint.disk_used_gib.toFixed(0)} / ${device.footprint.disk_total_gib.toFixed(0)} GB`}
                     />
                   )}
+
+                {(cpuSeries.length >= 2 || tempSeries.length >= 2) && (
+                  <div className="pt-1.5 border-t border-black/[0.05] dark:border-white/[0.06] grid grid-cols-2 gap-2.5">
+                    {cpuSeries.length >= 2 && (
+                      <Sparkline
+                        label="CPU 24h"
+                        values={cpuSeries}
+                        minVal={0}
+                        maxVal={100}
+                        unit="%"
+                        stroke="#34C759"
+                      />
+                    )}
+                    {tempSeries.length >= 2 && (
+                      <Sparkline
+                        label="Temp 24h"
+                        values={tempSeries}
+                        unit="°C"
+                        stroke="#FF9F0A"
+                      />
+                    )}
+                  </div>
+                )}
               </section>
             )}
 
@@ -686,6 +766,93 @@ export const DeviceInspector = memo(function DeviceInspector({
                   </div>
                 </div>
               )}
+
+              {device.cert_subject && (
+                <div className="flex items-center justify-between gap-2 py-2 px-3">
+                  <div className="flex items-center gap-2 text-[12px] text-[#8E8E93]">
+                    {device.revoked ? (
+                      <ShieldOff className="w-3.5 h-3.5 text-[#FF3B30]" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5 text-[#34C759]" />
+                    )}
+                    <span>mTLS Cert</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {device.revoked ? (
+                      <>
+                        <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-[#FF3B30]/15 text-[#FF3B30]">
+                          Revoked
+                        </span>
+                        <button
+                          disabled={busyAction !== null}
+                          onClick={triggerUnrevoke}
+                          className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-black/[0.06] dark:bg-white/[0.1] text-[#1C1C1E] dark:text-[#F5F5F7] hover:opacity-80 cursor-pointer"
+                        >
+                          Restore
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {certDaysLeft !== null && (
+                          <span
+                            className={`text-[11px] font-mono ${
+                              certDaysLeft <= 3
+                                ? "text-[#FF3B30]"
+                                : certDaysLeft <= 7
+                                  ? "text-[#FF9F0A]"
+                                  : "text-[#8E8E93]"
+                            }`}
+                          >
+                            {certDaysLeft <= 0 ? "Expired" : `${certDaysLeft}d left`}
+                          </span>
+                        )}
+                        {pendingConfirm === "revoke" ? (
+                          <span className="flex items-center gap-1">
+                            <button
+                              onClick={() => setPendingConfirm(null)}
+                              className="px-1.5 py-0.5 rounded-[6px] text-[10.5px] text-[#8E8E93] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              disabled={busyAction !== null}
+                              onClick={triggerRevoke}
+                              className="px-2 py-0.5 rounded-[6px] text-[10.5px] font-medium bg-[#FF3B30] text-white cursor-pointer"
+                            >
+                              Revoke
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            onClick={() => setPendingConfirm("revoke")}
+                            className="px-2 py-0.5 rounded-full text-[10.5px] font-medium text-[#8E8E93] hover:text-[#FF3B30] hover:bg-[#FF3B30]/10 transition-colors cursor-pointer"
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 py-2 px-3">
+                <div className="flex items-center gap-2 text-[12px] text-[#8E8E93]">
+                  <ArrowUpCircle className="w-3.5 h-3.5" />
+                  <span>OTA Channel</span>
+                </div>
+                <button
+                  onClick={() => onToggleCanary(device.id, !device.canary)}
+                  title="Canary devices receive signed OTA updates first and must soak healthy before the rest of the fleet updates"
+                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium transition-colors cursor-pointer ${
+                    device.canary
+                      ? "bg-[#FF9F0A]/15 text-[#B45309] dark:text-[#FF9F0A] border border-[#FF9F0A]/30"
+                      : "bg-black/[0.05] dark:bg-white/[0.08] text-[#636366] dark:text-[#AEAEB2]"
+                  }`}
+                >
+                  {device.canary ? "Canary" : "Stable"}
+                </button>
+              </div>
 
               {device.model && (
                 <PropertyRow
@@ -816,6 +983,62 @@ export const DeviceInspector = memo(function DeviceInspector({
     </motion.aside>
   );
 });
+
+function Sparkline({
+  label,
+  values,
+  minVal,
+  maxVal,
+  unit,
+  stroke,
+}: {
+  label: string;
+  values: number[];
+  minVal?: number;
+  maxVal?: number;
+  unit: string;
+  stroke: string;
+}) {
+  const lo = minVal ?? Math.min(...values);
+  const hi = Math.max(maxVal ?? Math.max(...values), lo + 1);
+  const w = 136;
+  const h = 28;
+  const step = values.length > 1 ? w / (values.length - 1) : w;
+  const pts = values
+    .map((v, i) => {
+      const x = (i * step).toFixed(1);
+      const y = (h - 2 - ((v - lo) / (hi - lo)) * (h - 4)).toFixed(1);
+      return `${x},${y}`;
+    })
+    .join(" ");
+  const latest = values[values.length - 1];
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[10.5px] text-[#8E8E93]">
+        <span>{label}</span>
+        <span className="font-mono text-[#1C1C1E] dark:text-[#E5E5EA]">
+          {latest.toFixed(0)}
+          {unit}
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        className="w-full h-7 overflow-visible"
+        preserveAspectRatio="none"
+      >
+        <polyline
+          fill="none"
+          stroke={stroke}
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          points={pts}
+        />
+      </svg>
+    </div>
+  );
+}
 
 function ResourceBar({
   icon,

@@ -7,32 +7,65 @@ use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::*;
 
-/// Verified client certificate identity attached to each mTLS agent request.
+/// Verified client certificate identity parsed with `x509-parser` and attached to each mTLS request.
 #[derive(Debug, Clone)]
 pub struct PeerIdentity {
     /// Subject Common Name (`OID 2.5.4.3`) if present in the leaf client certificate.
     pub cn: Option<String>,
-    /// Stable subject string (`cn` when present, else hashed Subject DN / leaf cert).
+    /// Stable subject string (`cn` when present, else formatted Subject DN / SHA-256 fallback).
     pub subject: String,
+    /// Hex-encoded certificate serial number.
+    pub serial_hex: Option<String>,
+    /// Issuer Common Name (or formatted Issuer DN).
+    pub issuer: Option<String>,
+    /// Certificate expiration timestamp (`notAfter`, Unix seconds).
+    pub not_after: Option<u64>,
+    /// DNS Subject Alternative Names present on the leaf cert.
+    pub dns_sans: Vec<String>,
+    /// Whether EKU explicitly permits client authentication (true if EKU absent or contains clientAuth).
+    pub client_auth_eku: bool,
 }
 
 /// Derive and authorize an authoritative `device_id` from a verified mTLS client certificate.
 ///
-/// When `device_domain` is configured (e.g. `devices.example.com`), the leaf certificate's
-/// Subject Common Name MUST be `<label>.<device_domain>` with a single valid DNS label,
-/// rejecting unrelated client certificates (DB certs, internal service certs, ACME certs)
-/// even if they chain to the same root CA.
+/// Enforces:
+/// 1. Certificate EKU permits client authentication (`client_auth_eku == true`).
+/// 2. Subject Common Name (CN) is present.
+/// 3. When `device_domain` is configured (e.g. `devices.example.com`), CN MUST be
+///    `<single-label>.<device_domain>`, rejecting unrelated certificates (DB certs,
+///    OpenBao certs, ACME certs) even if chained to the same root CA.
+/// 4. If `allowed_issuer` is configured, Issuer CN/DN must contain it (case-insensitive).
 pub fn authorize_peer_device_id(
     peer: &PeerIdentity,
     device_domain: Option<&str>,
+    allowed_issuer: Option<&str>,
 ) -> Result<String, String> {
+    if !peer.client_auth_eku {
+        return Err("client certificate Extended Key Usage does not allow clientAuth".to_string());
+    }
+
+    if let Some(req_issuer) = allowed_issuer.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = peer.issuer.as_deref().unwrap_or("");
+        if !actual
+            .to_ascii_lowercase()
+            .contains(&req_issuer.to_ascii_lowercase())
+        {
+            return Err(format!(
+                "client cert issuer '{actual}' does not match required '{req_issuer}'"
+            ));
+        }
+    }
+
     let cn = peer
         .cn
         .as_deref()
+        .or_else(|| peer.dns_sans.first().map(String::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "client certificate is missing a Subject Common Name (CN)".to_string())?;
+        .ok_or_else(|| "client certificate is missing a Subject CN / DNS SAN".to_string())?;
 
     if let Some(raw_domain) = device_domain {
         let domain = raw_domain
@@ -119,168 +152,114 @@ pub fn build_tls_acceptor(cfg: &Config) -> Result<Option<TlsAcceptor>, String> {
     Ok(Some(TlsAcceptor::from(Arc::new(server_config))))
 }
 
-/// Extract a stable peer identity from the verified leaf client X.509 certificate.
-/// Prefers the Subject Common Name (`OID 2.5.4.3`), falling back to a hash of the raw Subject DN
-/// so certificate renewals keep the exact same identity while preventing cross-device spoofing.
+/// Extract rich X.509 identity metadata from the verified leaf client certificate using `x509-parser`.
 pub fn extract_peer_identity(certs: &[CertificateDer<'_>]) -> Option<PeerIdentity> {
     let leaf = certs.first()?.as_ref();
-    let (cn, fallback) = extract_subject_cn_and_fallback(leaf);
-    let subject = cn.clone().or(fallback).unwrap_or_else(|| {
-        let mut h = Sha256::new();
-        h.update(leaf);
-        format!("sha256:{}", &h.finalize_hex()[..24])
-    });
-    Some(PeerIdentity { cn, subject })
-}
+    if let Ok((_, cert)) = X509Certificate::from_der(leaf) {
+        let cn = cert
+            .subject()
+            .iter_common_name()
+            .next()
+            .and_then(|attr| attr.as_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
 
-/// Minimal zero-dependency ASN.1 DER extractor for X.509 Subject Common Name (OID `2.5.4.3`).
-fn extract_subject_cn_and_fallback(cert_der: &[u8]) -> (Option<String>, Option<String>) {
-    // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, ... }
-    let Some((cert_body, _)) = read_der_tlv(cert_der, 0x30) else {
-        return (None, None);
-    };
-    let Some((tbs_body, _)) = read_der_tlv(cert_body, 0x30) else {
-        return (None, None);
-    };
+        let subject = cn.clone().unwrap_or_else(|| cert.subject().to_string());
+        let serial_hex = Some(cert.raw_serial_as_string());
 
-    let mut rem = tbs_body;
-    // Optional explicit version [0]
-    if rem.first() == Some(&0xA0) {
-        let Some((_, next)) = read_der_tlv(rem, 0xA0) else {
-            return (None, None);
-        };
-        rem = next;
-    }
-    // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE), validity (SEQUENCE)
-    for tag in [0x02u8, 0x30, 0x30, 0x30] {
-        let Some((_, next)) = read_der_tlv(rem, tag) else {
-            return (None, None);
-        };
-        rem = next;
-    }
-    // subject (SEQUENCE of RDN SETs)
-    let Some((subject_body, _)) = read_der_tlv(rem, 0x30) else {
-        return (None, None);
-    };
+        let issuer = cert
+            .issuer()
+            .iter_common_name()
+            .next()
+            .and_then(|attr| attr.as_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(cert.issuer().to_string()));
 
-    // OID 2.5.4.3 (id-at-commonName) DER encoding: 06 03 55 04 03
-    const CN_OID: &[u8] = &[0x55, 0x04, 0x03];
-    let mut rdn_rem = subject_body;
-    while !rdn_rem.is_empty() {
-        let Some((set_body, next_rdn)) = read_der_tlv(rdn_rem, 0x31) else {
-            break;
-        };
-        rdn_rem = next_rdn;
-        let mut attr_rem = set_body;
-        while !attr_rem.is_empty() {
-            let Some((seq_body, next_attr)) = read_der_tlv(attr_rem, 0x30) else {
-                break;
-            };
-            attr_rem = next_attr;
-            if let Some((oid, val_rem)) = read_der_tlv(seq_body, 0x06)
-                && oid == CN_OID
-                && let Some((val_bytes, _)) = read_der_any(val_rem)
-                && let Ok(cn) = std::str::from_utf8(val_bytes)
-            {
-                let trimmed = cn.trim();
-                if !trimmed.is_empty() {
-                    return (Some(trimmed.to_ascii_lowercase()), None);
+        let not_after = u64::try_from(cert.validity().not_after.timestamp()).ok();
+
+        let mut dns_sans = Vec::new();
+        if let Ok(Some(san)) = cert.subject_alternative_name() {
+            for name in &san.value.general_names {
+                if let GeneralName::DNSName(dns) = name {
+                    dns_sans.push(dns.trim().to_ascii_lowercase());
                 }
             }
         }
+
+        let client_auth_eku = match cert.extended_key_usage() {
+            Ok(Some(eku)) => eku.value.client_auth || eku.value.any,
+            Ok(None) => true,
+            Err(_) => false,
+        };
+
+        return Some(PeerIdentity {
+            cn,
+            subject,
+            serial_hex,
+            issuer,
+            not_after,
+            dns_sans,
+            client_auth_eku,
+        });
     }
 
-    // Fallback: hash the exact Subject DN bytes (still stable across renewals!)
-    if !subject_body.is_empty() {
-        let mut h = Sha256::new();
-        h.update(subject_body);
-        return (None, Some(format!("dn:{}", &h.finalize_hex()[..24])));
-    }
-    (None, None)
-}
-
-fn read_der_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
-    if *input.first()? != expected_tag {
-        return None;
-    }
-    read_der_any(input)
-}
-
-fn read_der_any(input: &[u8]) -> Option<(&[u8], &[u8])> {
-    if input.len() < 2 {
-        return None;
-    }
-    let len_byte = input[1];
-    let (len, header_len) = if len_byte < 0x80 {
-        (len_byte as usize, 2usize)
-    } else {
-        let num_octets = (len_byte & 0x7f) as usize;
-        if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
-            return None;
-        }
-        let mut len = 0usize;
-        for &b in &input[2..2 + num_octets] {
-            len = (len << 8) | (b as usize);
-        }
-        (len, 2 + num_octets)
-    };
-    let end = header_len.checked_add(len)?;
-    if end > input.len() {
-        return None;
-    }
-    Some((&input[header_len..end], &input[end..]))
+    // Fallback if leaf DER somehow couldn't be parsed after rustls accepted it
+    let mut h = Sha256::new();
+    h.update(leaf);
+    Some(PeerIdentity {
+        cn: None,
+        subject: format!("sha256:{}", &h.finalize_hex()[..24]),
+        serial_hex: None,
+        issuer: None,
+        not_after: None,
+        dns_sans: Vec::new(),
+        client_auth_eku: false,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn extracts_cn_from_minimal_der_cert() {
-        // Minimal synthetic DER Certificate with Subject CN="node1.devices.local"
-        fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-            let mut out = vec![tag];
-            if content.len() < 0x80 {
-                out.push(content.len() as u8);
-            } else {
-                out.push(0x81);
-                out.push(content.len() as u8);
-            }
-            out.extend_from_slice(content);
-            out
+    fn mk_peer(cn: Option<&str>, issuer: Option<&str>, eku: bool) -> PeerIdentity {
+        PeerIdentity {
+            cn: cn.map(ToOwned::to_owned),
+            subject: cn.unwrap_or("dn:unknown").to_string(),
+            serial_hex: Some("aa:bb:cc".into()),
+            issuer: issuer.map(ToOwned::to_owned),
+            not_after: Some(1_900_000_000),
+            dns_sans: cn.map(|c| vec![c.to_string()]).unwrap_or_default(),
+            client_auth_eku: eku,
         }
-        let oid = tlv(0x06, &[0x55, 0x04, 0x03]);
-        let val = tlv(0x0C, b"Node1.Devices.Local");
-        let mut atv = oid;
-        atv.extend_from_slice(&val);
-        let rdn = tlv(0x31, &tlv(0x30, &atv));
-        let subject = tlv(0x30, &rdn);
-
-        let mut tbs = Vec::new();
-        tbs.extend_from_slice(&tlv(0xA0, &tlv(0x02, &[2]))); // v3
-        tbs.extend_from_slice(&tlv(0x02, &[1])); // serial
-        tbs.extend_from_slice(&tlv(0x30, &[])); // sig alg
-        tbs.extend_from_slice(&tlv(0x30, &[])); // issuer
-        tbs.extend_from_slice(&tlv(0x30, &[])); // validity
-        tbs.extend_from_slice(&subject); // subject
-        let cert = tlv(0x30, &tlv(0x30, &tbs));
-
-        assert_eq!(
-            extract_subject_cn_and_fallback(&cert).0.as_deref(),
-            Some("node1.devices.local")
-        );
     }
 
     #[test]
-    fn enforces_device_domain_cn_suffix() {
-        let ok_peer = PeerIdentity {
-            cn: Some("node1.devices.example.com".into()),
-            subject: "node1.devices.example.com".into(),
-        };
+    fn enforces_device_domain_eku_and_issuer() {
+        let ok_peer = mk_peer(
+            Some("node1.devices.example.com"),
+            Some("Homelab Devices Intermediate CA"),
+            true,
+        );
         assert_eq!(
-            authorize_peer_device_id(&ok_peer, Some("devices.example.com")).as_deref(),
+            authorize_peer_device_id(
+                &ok_peer,
+                Some("devices.example.com"),
+                Some("Devices Intermediate")
+            )
+            .as_deref(),
             Ok("node1")
         );
+
+        // Wrong issuer rejected
+        assert!(
+            authorize_peer_device_id(&ok_peer, Some("devices.example.com"), Some("Other CA"))
+                .is_err()
+        );
+
+        // Missing clientAuth EKU rejected
+        let no_eku = mk_peer(Some("node1.devices.example.com"), None, false);
+        assert!(authorize_peer_device_id(&no_eku, Some("devices.example.com"), None).is_err());
 
         for bad_cn in [
             "postgres.db.example.com",
@@ -290,21 +269,15 @@ mod tests {
             "sub.node1.devices.example.com",
             ".devices.example.com",
         ] {
-            let p = PeerIdentity {
-                cn: Some(bad_cn.into()),
-                subject: bad_cn.into(),
-            };
+            let p = mk_peer(Some(bad_cn), None, true);
             assert!(
-                authorize_peer_device_id(&p, Some("devices.example.com")).is_err(),
+                authorize_peer_device_id(&p, Some("devices.example.com"), None).is_err(),
                 "expected rejection for CN '{bad_cn}'"
             );
         }
 
-        let no_cn = PeerIdentity {
-            cn: None,
-            subject: "dn:123456".into(),
-        };
-        assert!(authorize_peer_device_id(&no_cn, Some("devices.example.com")).is_err());
-        assert!(authorize_peer_device_id(&no_cn, None).is_err());
+        let no_cn = mk_peer(None, None, true);
+        assert!(authorize_peer_device_id(&no_cn, Some("devices.example.com"), None).is_err());
+        assert!(authorize_peer_device_id(&no_cn, None, None).is_err());
     }
 }

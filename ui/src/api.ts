@@ -1,4 +1,11 @@
-import type { DeviceKind, DeviceRecord, HealthInfo, PowerAction } from "./types";
+import type {
+  AuditEntry,
+  DeviceKind,
+  DeviceRecord,
+  HealthInfo,
+  PowerAction,
+  TelemetrySample,
+} from "./types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
 
@@ -17,6 +24,7 @@ export async function patchDevice(
     pin_lng?: number;
     pin_label?: string;
     clear_pin?: boolean;
+    canary?: boolean;
   }
 ): Promise<DeviceRecord> {
   const res = await fetch(`${API_BASE}/api/v1/devices/${encodeURIComponent(id)}`, {
@@ -82,6 +90,55 @@ export async function triggerAgentUpdate(
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (!res.ok) {
     throw new Error(data.error ?? `Update failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function fetchDeviceHistory(
+  id: string,
+  hours = 24
+): Promise<TelemetrySample[]> {
+  const res = await fetch(
+    `${API_BASE}/api/v1/devices/${encodeURIComponent(id)}/history?hours=${hours}`
+  );
+  if (!res.ok) return [];
+  return res.json();
+}
+
+export async function fetchAuditLog(
+  limit = 50,
+  deviceId?: string
+): Promise<AuditEntry[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (deviceId) params.set("device_id", deviceId);
+  const res = await fetch(`${API_BASE}/api/v1/audit?${params.toString()}`);
+  if (!res.ok) return [];
+  return res.json();
+}
+
+export async function revokeDeviceCert(
+  id: string,
+  reason?: string
+): Promise<DeviceRecord> {
+  const res = await fetch(`${API_BASE}/api/v1/devices/${encodeURIComponent(id)}/revoke`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(reason ? { reason } : {}),
+  });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok) {
+    throw new Error(data.error ?? `Revoke failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function unrevokeDeviceCert(id: string): Promise<DeviceRecord> {
+  const res = await fetch(`${API_BASE}/api/v1/devices/${encodeURIComponent(id)}/unrevoke`, {
+    method: "POST",
+  });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok) {
+    throw new Error(data.error ?? `Restore failed (HTTP ${res.status})`);
   }
   return data;
 }
