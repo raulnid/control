@@ -46,7 +46,7 @@ assert_contains "agent usage mentions --allow-insecure-http" "$U1" "--allow-inse
 # log, ok, err (2 tests each)
 assert_contains "agent log prints message" "$(log hello)" "hello"
 assert_contains "agent log handles multi-word" "$(log a b c)" "a b c"
-assert_contains "agent ok prints checkmark" "$(ok done)" "done"
+assert_contains "agent ok prints checkmark" "$(ok "done")" "done"
 assert_contains "agent ok handles paths" "$(ok /tmp/x)" "/tmp/x"
 assert_fail "agent err exits non-zero (case 1)" bash -c 'CONTROL_INSTALLER_LIB_ONLY=1 source "$1"; err "boom"' _ "${SCRIPT_DIR}/install-agent.sh"
 assert_fail "agent err exits non-zero (case 2)" bash -c 'CONTROL_INSTALLER_LIB_ONLY=1 source "$1"; err "bad url"' _ "${SCRIPT_DIR}/install-agent.sh"
