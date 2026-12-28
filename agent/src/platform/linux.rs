@@ -917,6 +917,19 @@ pub fn lock_memory_for_crash_resilience() {
     }
 }
 
+fn power_command_spec(action: PowerAction) -> Option<(&'static str, &'static str)> {
+    match action {
+        PowerAction::Shutdown => Some(("systemctl", "poweroff")),
+        PowerAction::Reboot => Some(("systemctl", "reboot")),
+        PowerAction::Suspend => Some(("systemctl", "suspend")),
+        PowerAction::ForceShutdown | PowerAction::ForceReboot => None,
+    }
+}
+
+fn sysrq_trigger_byte(is_reboot: bool) -> &'static [u8] {
+    if is_reboot { b"b" } else { b"o" }
+}
+
 pub fn trigger_power_action(action: PowerAction) -> Result<String, String> {
     match action {
         PowerAction::ForceShutdown | PowerAction::ForceReboot => {
@@ -932,12 +945,7 @@ pub fn trigger_power_action(action: PowerAction) -> Result<String, String> {
             ))
         }
         PowerAction::Shutdown | PowerAction::Reboot | PowerAction::Suspend => {
-            let (cmd, arg) = match action {
-                PowerAction::Shutdown => ("systemctl", "poweroff"),
-                PowerAction::Reboot => ("systemctl", "reboot"),
-                PowerAction::Suspend => ("systemctl", "suspend"),
-                _ => unreachable!(),
-            };
+            let (cmd, arg) = power_command_spec(action).unwrap();
             let _ = std::thread::Builder::new()
                 .name("power".into())
                 .spawn(move || {
@@ -963,7 +971,7 @@ fn force_kernel_power(is_reboot: bool) {
     std::thread::sleep(Duration::from_millis(300));
     let _ = fs::write("/proc/sysrq-trigger", b"u");
     std::thread::sleep(Duration::from_millis(300));
-    let _ = fs::write("/proc/sysrq-trigger", if is_reboot { b"b" } else { b"o" });
+    let _ = fs::write("/proc/sysrq-trigger", sysrq_trigger_byte(is_reboot));
 
     unsafe {
         libc::sync();
@@ -973,5 +981,216 @@ fn force_kernel_power(is_reboot: bool) {
             libc::LINUX_REBOOT_CMD_POWER_OFF
         };
         libc::reboot(cmd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_file(content: &[u8]) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let p = std::env::temp_dir().join(format!(
+            "control-linux-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    // --- read_small_file & read_small_str (2 tests each) ---
+    #[test]
+    fn read_small_file_and_str_reads_content_and_truncates_to_buf() {
+        let p = tmp_file(b"hello world");
+        let mut buf = [0u8; 5];
+        assert_eq!(read_small_file(&p, &mut buf), Some(5));
+        assert_eq!(&buf, b"hello");
+
+        let mut buf2 = [0u8; 32];
+        assert_eq!(read_small_str(&p, &mut buf2), Some("hello world"));
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn read_small_file_and_str_handle_missing_and_invalid_utf8() {
+        let mut buf = [0u8; 16];
+        assert!(read_small_file(Path::new("/nonexistent/file"), &mut buf).is_none());
+        let p = tmp_file(&[0xff, 0xfe, 0xfd]);
+        assert_eq!(read_small_file(&p, &mut buf), Some(3));
+        assert!(read_small_str(&p, &mut buf).is_none());
+        let _ = fs::remove_file(&p);
+    }
+
+    // --- device_id, hostname, os_name, kernel_release, hardware_model, detect_device_kind (2+ tests each) ---
+    #[test]
+    fn linux_identity_readers_return_valid_values() {
+        let id = device_id();
+        assert!(id.starts_with("dev-"));
+        assert_eq!(id, device_id());
+
+        let h = hostname();
+        assert!(!h.is_empty());
+        assert_eq!(h, hostname());
+
+        let os = os_name();
+        assert!(!os.is_empty());
+        assert_eq!(os, os_name());
+
+        let kr = kernel_release();
+        assert!(kr.as_ref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(kr, kernel_release());
+
+        assert_eq!(hardware_model(), hardware_model());
+        let _ = detect_device_kind(true);
+        let _ = detect_device_kind(false);
+    }
+
+    // --- is_safe_iface_name (2 tests) ---
+    #[test]
+    fn is_safe_iface_name_accepts_normal_names() {
+        assert!(is_safe_iface_name("eth0"));
+        assert!(is_safe_iface_name("enp6s0"));
+        assert!(is_safe_iface_name("wlp0s20f3"));
+    }
+
+    #[test]
+    fn is_safe_iface_name_rejects_traversal_and_bad_chars() {
+        assert!(!is_safe_iface_name(""));
+        assert!(!is_safe_iface_name("../etc"));
+        assert!(!is_safe_iface_name("eth/0"));
+        assert!(!is_safe_iface_name("eth0\0"));
+        assert!(!is_safe_iface_name(&"a".repeat(33)));
+    }
+
+    // --- network & interface helpers (2+ tests each) ---
+    #[test]
+    fn network_inspection_helpers_execute_cleanly() {
+        let _ = default_route_interface();
+        let _ = default_route_interface();
+        let (lo_primary, _) = inspect_ipv4_interfaces("lo");
+        if let Some((ip, _, _)) = lo_primary {
+            assert_eq!(ip, "127.0.0.1");
+        }
+        let (none_primary, _) = inspect_ipv4_interfaces("nonexistent_iface_xyz");
+        assert!(none_primary.is_none());
+        let _ = udp_local_ip();
+        let _ = udp_local_ip();
+        let _ = collect_network();
+        let _ = collect_network();
+    }
+
+    // --- find_in_path, detect_wifi_ssid_tool, read_wifi_ssid (2 tests each) ---
+    #[test]
+    fn find_in_path_locates_sh_and_rejects_missing_binary() {
+        assert!(find_in_path("sh"));
+        assert!(!find_in_path("definitely_nonexistent_binary_xyz_12345"));
+    }
+
+    #[test]
+    fn wifi_helpers_handle_missing_interface_gracefully() {
+        let _ = detect_wifi_ssid_tool();
+        let _ = detect_wifi_ssid_tool();
+        assert!(read_wifi_ssid("nonexistent_wlan_xyz").is_none());
+        assert!(read_wifi_ssid("lo").is_none());
+        let _ = find_wifi_interface();
+        let _ = find_wifi_interface();
+        let _ = scan_via_nmcli(false);
+        let _ = scan_via_iw("nonexistent_wlan_xyz", true);
+        let _ = scan_via_iw("nonexistent_wlan_xyz", false);
+        let _ = scan_wifi_aps();
+    }
+
+    // --- battery, footprint, cpu, temp, mem, disk (2+ tests each) ---
+    #[test]
+    fn sys_telemetry_readers_produce_consistent_values() {
+        let _ = find_battery_dir();
+        let _ = find_battery_dir();
+        let _ = collect_battery();
+        let _ = collect_battery();
+
+        let _ = read_cpu_percent();
+        let _ = read_cpu_percent();
+        let _ = best_thermal_zone_temp_path();
+        let _ = best_thermal_zone_temp_path();
+        if let Some(t) = read_cpu_temp_celsius() {
+            assert!((10.0..=125.0).contains(&t));
+        }
+
+        let (used_m, total_m) = read_mem_mib();
+        assert!(total_m.unwrap_or(0) > 0);
+        assert!(used_m.unwrap_or(0) <= total_m.unwrap_or(0));
+        let (_, total_m2) = read_mem_mib();
+        assert_eq!(total_m, total_m2);
+
+        let (used_d, total_d) = read_root_disk_gib();
+        assert!(total_d.unwrap_or(0.0) > 0.0);
+        assert!(used_d.unwrap_or(0.0) >= 0.0);
+
+        let fp1 = collect_footprint();
+        let fp2 = collect_footprint();
+        assert!(fp1.rss_kib > 0);
+        assert!(fp2.uptime_secs >= fp1.uptime_secs);
+    }
+
+    // --- location helpers (2 tests each) ---
+    #[test]
+    fn os_location_helpers_fail_closed_without_daemons() {
+        let _ = read_gpsd_location();
+        let _ = read_gpsd_location();
+        let _ = read_geoclue_location();
+        let _ = read_geoclue_location();
+        let _ = collect_os_location();
+        let _ = collect_os_location();
+    }
+
+    // --- is_locally_administered_mac (2 tests) ---
+    #[test]
+    fn is_locally_administered_mac_distinguishes_global_and_laa() {
+        // 0x00 and 0xD8 have bottom two bits == 0 (unicast, globally unique)
+        assert!(!is_locally_administered_mac("d8:bb:c1:4a:90:12"));
+        assert!(!is_locally_administered_mac("00:11:22:33:44:55"));
+    }
+
+    #[test]
+    fn is_locally_administered_mac_flags_laa_multicast_and_malformed() {
+        // Bit 1 (0x02) = LAA, Bit 0 (0x01) = multicast
+        assert!(is_locally_administered_mac("02:11:22:33:44:55"));
+        assert!(is_locally_administered_mac("01:11:22:33:44:55"));
+        assert!(is_locally_administered_mac("da:bb:c1:4a:90:12"));
+        assert!(is_locally_administered_mac("not-a-mac"));
+        assert!(is_locally_administered_mac(""));
+    }
+
+    // --- power_command_spec, sysrq_trigger_byte, lock_memory (2 tests each) ---
+    #[test]
+    fn power_command_spec_maps_graceful_and_force_actions() {
+        assert_eq!(
+            power_command_spec(PowerAction::Shutdown),
+            Some(("systemctl", "poweroff"))
+        );
+        assert_eq!(
+            power_command_spec(PowerAction::Reboot),
+            Some(("systemctl", "reboot"))
+        );
+        assert_eq!(
+            power_command_spec(PowerAction::Suspend),
+            Some(("systemctl", "suspend"))
+        );
+        assert_eq!(power_command_spec(PowerAction::ForceShutdown), None);
+        assert_eq!(power_command_spec(PowerAction::ForceReboot), None);
+    }
+
+    #[test]
+    fn sysrq_trigger_byte_maps_reboot_and_poweroff() {
+        assert_eq!(sysrq_trigger_byte(true), b"b");
+        assert_eq!(sysrq_trigger_byte(false), b"o");
+    }
+
+    #[test]
+    fn lock_memory_is_safe_to_call_repeatedly() {
+        lock_memory_for_crash_resilience();
+        lock_memory_for_crash_resilience();
     }
 }

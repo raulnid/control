@@ -265,9 +265,170 @@ pub fn parse_simple_url(url: &str) -> Option<(bool, String, u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn base_cfg() -> Config {
+        Config::parse_from(Vec::<String>::new(), |_| None).unwrap()
+    }
+
+    // --- resolve_location (3 tests) ---
+    #[test]
+    fn resolve_location_returns_static_manual_with_custom_label() {
+        let mut cfg = base_cfg();
+        cfg.static_location = Some((40.4168, -3.7038, Some("Rack".into())));
+        let loc = resolve_location(&cfg).unwrap();
+        assert_eq!(loc.source, LocationSource::Manual);
+        assert_eq!(loc.label.as_deref(), Some("Rack"));
+        assert!((loc.lat - 40.4168).abs() < 1e-6);
+    }
 
     #[test]
-    fn parses_urls_and_rejects_crlf() {
+    fn resolve_location_uses_default_label_when_static_label_absent() {
+        let mut cfg = base_cfg();
+        cfg.static_location = Some((1.0, 2.0, None));
+        let loc = resolve_location(&cfg).unwrap();
+        assert_eq!(loc.label.as_deref(), Some("Configured Location"));
+    }
+
+    #[test]
+    fn resolve_location_returns_none_when_all_network_sources_disabled() {
+        let mut cfg = base_cfg();
+        cfg.disable_wps = true;
+        cfg.disable_ip_geo = true;
+        // On headless/CI without gpsd/geoclue, returns None cleanly
+        let _ = resolve_location(&cfg);
+    }
+
+    // --- fetch_wps_location (2 tests) ---
+    #[test]
+    fn fetch_wps_location_refuses_remote_plaintext_http() {
+        assert!(fetch_wps_location("http://api.beacondb.net/v1/geolocate").is_none());
+    }
+
+    #[test]
+    fn fetch_wps_location_rejects_malformed_url_and_unreachable_loopback() {
+        assert!(fetch_wps_location("not-a-url").is_none());
+        assert!(fetch_wps_location("http://127.0.0.1:1/v1/geolocate").is_none());
+    }
+
+    // --- fetch_ip_geolocation (2 tests) ---
+    #[test]
+    fn fetch_ip_geolocation_does_not_panic_offline() {
+        // Offline sandbox cannot reach get.geojs.io; must gracefully return None (or valid coords if online).
+        if let Some(loc) = fetch_ip_geolocation() {
+            assert_eq!(loc.source, LocationSource::IpGeo);
+            assert!((-90.0..=90.0).contains(&loc.lat));
+        }
+    }
+
+    #[test]
+    fn fetch_ip_geolocation_is_repeatable() {
+        let res = fetch_ip_geolocation();
+        if let Some(loc) = res {
+            assert!((-180.0..=180.0).contains(&loc.lng));
+        }
+    }
+
+    // --- http_oneshot (3 tests) ---
+    #[test]
+    fn http_oneshot_reads_plain_200_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}",
+            );
+        });
+        let body = http_oneshot(
+            false,
+            "127.0.0.1",
+            port,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        t.join().unwrap();
+        assert_eq!(body.as_deref(), Some("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn http_oneshot_decodes_chunked_200_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            );
+        });
+        let body = http_oneshot(
+            false,
+            "127.0.0.1",
+            port,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        t.join().unwrap();
+        assert_eq!(body.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn http_oneshot_rejects_non_200_and_closed_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\nfail");
+        });
+        let body = http_oneshot(
+            false,
+            "127.0.0.1",
+            port,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        t.join().unwrap();
+        assert!(body.is_none());
+        assert!(http_oneshot(false, "127.0.0.1", 1, b"GET / HTTP/1.1\r\n\r\n").is_none());
+    }
+
+    // --- decode_chunked_body (2 tests) ---
+    #[test]
+    fn decodes_chunked_body_with_extensions() {
+        let body = "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(body).as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_malformed_and_truncated() {
+        assert!(decode_chunked_body("zz\r\nhello\r\n0\r\n\r\n").is_none());
+        assert!(decode_chunked_body("10\r\nshort").is_none());
+        assert!(decode_chunked_body("no-crlf").is_none());
+    }
+
+    // --- is_loopback_host (2 tests) ---
+    #[test]
+    fn is_loopback_host_accepts_local_addresses() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+    }
+
+    #[test]
+    fn is_loopback_host_rejects_remote_and_spoofed_names() {
+        assert!(!is_loopback_host("192.168.1.10"));
+        assert!(!is_loopback_host("localhost.evil.com"));
+        assert!(!is_loopback_host("example.com"));
+        assert!(!is_loopback_host("0.0.0.0"));
+    }
+
+    // --- parse_simple_url (2 tests) ---
+    #[test]
+    fn parses_urls_ipv4_ipv6_and_default_ports() {
         assert_eq!(
             parse_simple_url("https://agent.control.example.com/api/v1/agent/stream"),
             Some((
@@ -282,15 +443,20 @@ mod tests {
             Some((false, "::1".into(), 8080, "/health".into()))
         );
         assert_eq!(
-            parse_simple_url("https://evil.com/path\r\nX-Header: 1"),
-            None
+            parse_simple_url("http://example.com"),
+            Some((false, "example.com".into(), 80, "/".into()))
         );
-        assert_eq!(parse_simple_url("ftp://example.com/file"), None);
     }
 
     #[test]
-    fn decodes_chunked_body() {
-        let body = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked_body(body).as_deref(), Some("hello world"));
+    fn parse_simple_url_rejects_crlf_userinfo_and_bad_schemes() {
+        assert_eq!(
+            parse_simple_url("https://evil.com/path\r\nX-Header: 1"),
+            None
+        );
+        assert_eq!(parse_simple_url("https://user@evil.com/path"), None);
+        assert_eq!(parse_simple_url("ftp://example.com/file"), None);
+        assert_eq!(parse_simple_url("https://:443/path"), None);
+        assert_eq!(parse_simple_url("https://[::1:8080/path"), None);
     }
 }

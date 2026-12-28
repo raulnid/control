@@ -50,6 +50,9 @@ jobs:
       - name: Install dependencies
         run: npm --prefix ui ci
 
+      - name: Run UI tests
+        run: npm --prefix ui test
+
       - name: Typecheck & production build
         run: npm --prefix ui run build
 
@@ -63,9 +66,13 @@ jobs:
         run: |
           bash -n scripts/install-agent.sh
           bash -n scripts/install-server.sh
+          bash -n scripts/test-scripts.sh
+
+      - name: Run shell script tests
+        run: bash scripts/test-scripts.sh
 
       - name: Run ShellCheck
-        run: shellcheck -S warning scripts/install-agent.sh scripts/install-server.sh
+        run: shellcheck -S warning scripts/install-agent.sh scripts/install-server.sh scripts/test-scripts.sh
 
   secrets:
     name: Secret Scan (Gitleaks)

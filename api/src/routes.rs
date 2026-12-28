@@ -1,4 +1,4 @@
-use crate::state::{AppState, encode_sse_frame, now_unix_secs, server_rss_kib};
+use crate::state::{AppState, StateError, now_unix_secs, server_rss_kib};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use control_shared::{
-    DeviceKind, LocationInfo, LocationSource, PowerAction, ServerFrame, UiEvent, is_valid_coords,
+    DeviceKind, LocationInfo, LocationSource, PowerAction, ServerFrame, is_valid_coords,
 };
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,13 @@ pub async fn install_script(State(state): State<Arc<AppState>>, headers: HeaderM
     }
     if let Some(dom) = state.device_domain.as_deref().filter(|d| is_safe_domain(d)) {
         rendered = rendered.replacen("__CONTROL_DEFAULT_DEVICE_DOMAIN__", dom, 1);
+    }
+    if let Some(pk) = state
+        .ota_pubkey
+        .as_deref()
+        .filter(|p| control_shared::is_valid_sha256_hex(p))
+    {
+        rendered = rendered.replacen("__CONTROL_DEFAULT_OTA_PUBKEY__", pk, 1);
     }
 
     let mut resp = (StatusCode::OK, rendered).into_response();
@@ -257,8 +264,8 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
     })
 }
 
-pub async fn list_devices(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.list_devices())
+pub async fn list_devices(State(state): State<Arc<AppState>>) -> Response {
+    state.with_devices(|devices| Json(devices).into_response())
 }
 
 #[derive(Deserialize)]
@@ -389,6 +396,19 @@ pub struct RevokeRequest {
     pub reason: Option<String>,
 }
 
+fn state_error_response(err: StateError) -> Response {
+    let status = match err {
+        StateError::NotFound(_) => StatusCode::NOT_FOUND,
+        StateError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        StateError::Persistence(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+    )
+        .into_response()
+}
+
 pub async fn revoke_device(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -397,13 +417,9 @@ pub async fn revoke_device(
 ) -> Response {
     let actor = extract_actor(&state, &headers);
     let reason = body.and_then(|Json(b)| b.reason);
-    match state.revoke_device(&id, &actor, reason) {
+    match state.revoke_device(&id, &actor, reason).await {
         Ok(dev) => (StatusCode::OK, Json(dev)).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+        Err(err) => state_error_response(err),
     }
 }
 
@@ -413,13 +429,9 @@ pub async fn unrevoke_device(
     headers: HeaderMap,
 ) -> Response {
     let actor = extract_actor(&state, &headers);
-    match state.unrevoke_device(&id, &actor) {
+    match state.unrevoke_device(&id, &actor).await {
         Ok(dev) => (StatusCode::OK, Json(dev)).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+        Err(err) => state_error_response(err),
     }
 }
 
@@ -492,6 +504,7 @@ pub async fn power_command(
                 command_id: command_id.clone(),
                 action,
             };
+            state.register_pending_command(&command_id, &id, &id);
             match state.send_frame(&id, &frame).await {
                 Ok(()) => {
                     let msg = format!("dispatched {action:?} to {id}");
@@ -588,6 +601,7 @@ pub async fn locate_device(State(state): State<Arc<AppState>>, Path(id): Path<St
         command_id: command_id.clone(),
         include_location: true,
     };
+    state.register_pending_command(&command_id, &id, &id);
     match state.send_frame(&id, &frame).await {
         Ok(()) => (
             StatusCode::ACCEPTED,
@@ -627,13 +641,10 @@ impl Stream for SseStream {
 pub async fn ui_events(State(state): State<Arc<AppState>>) -> Response {
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     let mut bcast = state.ui_tx.subscribe();
-    let initial_devices = state.list_devices();
+    let snapshot = state.snapshot_frame();
 
     tokio::spawn(async move {
-        let snapshot = UiEvent::Snapshot {
-            devices: initial_devices,
-        };
-        if let Ok(line) = encode_sse_frame(&snapshot)
+        if let Ok(line) = snapshot
             && tx.send(line).await.is_err()
         {
             return;
@@ -651,7 +662,14 @@ pub async fn ui_events(State(state): State<Arc<AppState>>) -> Response {
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        // This browser missed updates (e.g. a device going offline): resync it.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(line) = state.snapshot_frame()
+                                && tx.send(line).await.is_err()
+                            {
+                                break;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -689,11 +707,15 @@ mod tests {
     use control_shared::{AgentFootprint, TelemetryPayload};
 
     fn test_state() -> Arc<AppState> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "control-api-test-{}-{}",
+            "control-api-test-{}-{}-{seq}",
             std::process::id(),
             now_unix_secs()
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         AppState::new(AppConfigMeta {
             data_dir: dir,
             binaries_dir: None,
@@ -702,14 +724,17 @@ mod tests {
             step_ca_url: Some("https://ca.example.com".to_string()),
             device_domain: Some("devices.example.com".to_string()),
             allowed_issuer: None,
+            ota_pubkey: None,
             auth_header_name: None,
             canary_soak_secs: 300,
             tls_enabled: true,
+            require_mtls: true,
             seed_demo: false,
             db: None,
             initial_devices: None,
             initial_revoked: None,
         })
+        .unwrap()
     }
 
     #[test]
@@ -863,5 +888,488 @@ mod tests {
                 .claim_device_ownership("dev-test01", "rogue.devices.example.com")
                 .is_err()
         );
+    }
+
+    // --- install_script C6 ota_pubkey injection + public_url (2 tests) ---
+    #[tokio::test]
+    async fn install_script_injects_ota_pubkey_and_public_url_c6() {
+        let data_dir =
+            std::env::temp_dir().join(format!("control-routes-ota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let st = AppState::new(AppConfigMeta {
+            data_dir: data_dir.clone(),
+            binaries_dir: None,
+            agent_url: Some("https://agent.example.com".into()),
+            public_url: Some("https://ui.example.com".into()),
+            step_ca_url: Some("https://ca.example.com".into()),
+            device_domain: Some("devices.example.com".into()),
+            allowed_issuer: None,
+            ota_pubkey: Some("ab".repeat(32)),
+            auth_header_name: None,
+            canary_soak_secs: 300,
+            tls_enabled: true,
+            require_mtls: true,
+            seed_demo: false,
+            db: None,
+            initial_devices: None,
+            initial_revoked: None,
+        })
+        .unwrap();
+        let resp = install_script(State(st), HeaderMap::new()).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains(&"ab".repeat(32)));
+        assert!(text.contains("https://ui.example.com"));
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    // --- health, list_devices, extract_actor, query_param, state_error_response (2+ tests each) ---
+    #[tokio::test]
+    async fn health_and_list_devices_return_expected_json() {
+        let st = test_state();
+        let Json(h) = health(State(Arc::clone(&st))).await;
+        assert!(h.ok);
+        assert_eq!(h.devices_total, 0);
+        assert_eq!(h.device_domain.as_deref(), Some("devices.example.com"));
+
+        let resp = list_devices(State(st)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"[]");
+    }
+
+    #[test]
+    fn extract_actor_query_param_and_state_error_response() {
+        let st = test_state();
+        let mut h = HeaderMap::new();
+        assert_eq!(extract_actor(&st, &h), "local");
+        h.insert(
+            HeaderName::from_static("x-authentik-username"),
+            HeaderValue::from_static("raulnid"),
+        );
+        assert_eq!(extract_actor(&st, &h), "raulnid");
+
+        let uri: Uri = "/api/v1/audit?device_id=node1&limit=25".parse().unwrap();
+        assert_eq!(query_param(&uri, "device_id"), Some("node1"));
+        assert_eq!(query_param(&uri, "limit"), Some("25"));
+        assert_eq!(query_param(&uri, "missing"), None);
+
+        assert_eq!(
+            state_error_response(StateError::NotFound("x".into())).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            state_error_response(StateError::BadRequest("x".into())).status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            state_error_response(StateError::Persistence("x".into())).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    // --- stream_binary_response, download_agent_binary, download_agent_by_arch, FileChunkStream (3 tests) ---
+    #[tokio::test]
+    async fn binary_downloads_stream_bytes_and_support_etag_304() {
+        let dir = std::env::temp_dir().join(format!("control-dl-test-{}", std::process::id()));
+        let bin_dir = dir.join("bins");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            bin_dir.join("control-agent-linux-x86_64"),
+            b"\x7fELFtest-bin",
+        )
+        .unwrap();
+
+        let st = AppState::new(AppConfigMeta {
+            data_dir: dir.clone(),
+            binaries_dir: Some(bin_dir),
+            agent_url: None,
+            public_url: None,
+            step_ca_url: None,
+            device_domain: None,
+            allowed_issuer: None,
+            ota_pubkey: None,
+            auth_header_name: None,
+            canary_soak_secs: 300,
+            tls_enabled: false,
+            require_mtls: false,
+            seed_demo: false,
+            db: None,
+            initial_devices: None,
+            initial_revoked: None,
+        })
+        .unwrap();
+
+        let resp = download_agent_binary(
+            State(Arc::clone(&st)),
+            Path("control-agent-linux-x86_64".into()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp.headers().get(header::ETAG).unwrap().clone();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"\x7fELFtest-bin");
+
+        // ETag conditional GET -> 304 Not Modified
+        let mut cond = HeaderMap::new();
+        cond.insert(header::IF_NONE_MATCH, etag);
+        let resp304 =
+            download_agent_by_arch(State(Arc::clone(&st)), Path("x86_64".into()), cond).await;
+        assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+
+        // Missing arch -> 404
+        let resp404 =
+            download_agent_by_arch(State(st), Path("riscv64".into()), HeaderMap::new()).await;
+        assert_eq!(resp404.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- delete_device, device_history, list_audit, revoke_device, unrevoke_device, power_command, trigger_update, locate_device, ui_events (4 tests) ---
+    #[tokio::test]
+    async fn device_action_routes_enforce_statuses_and_record_audit() {
+        let st = test_state();
+        let peer = crate::tls::PeerIdentity {
+            cn: Some("n1.devices.example.com".into()),
+            subject: "n1.devices.example.com".into(),
+            serial_hex: Some("aa".into()),
+            issuer: Some("CA".into()),
+            not_after: None,
+            dns_sans: vec![],
+            client_auth_eku: true,
+        };
+        st.upsert_telemetry(
+            TelemetryPayload {
+                device_id: "n1".into(),
+                hostname: "n1".into(),
+                os: "Linux".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.1.0".into(),
+                binary_sha256: None,
+                kernel: None,
+                model: None,
+                default_kind: DeviceKind::Server,
+                network: None,
+                battery: None,
+                location: None,
+                footprint: None,
+                timestamp: now_unix_secs(),
+            },
+            Some(&peer),
+        )
+        .unwrap();
+
+        // Offline device -> power/locate/update return 409 Conflict; wake without MAC returns 400
+        let r_pwr_off = power_command(
+            State(Arc::clone(&st)),
+            Path("n1".into()),
+            HeaderMap::new(),
+            Json(PowerRequest {
+                action: PowerAction::Reboot,
+                relay_device_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_pwr_off.status(), StatusCode::CONFLICT);
+
+        let r_wake_nomac = power_command(
+            State(Arc::clone(&st)),
+            Path("n1".into()),
+            HeaderMap::new(),
+            Json(PowerRequest {
+                action: PowerAction::Wake,
+                relay_device_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_wake_nomac.status(), StatusCode::BAD_REQUEST);
+
+        let r_loc_off = locate_device(State(Arc::clone(&st)), Path("n1".into())).await;
+        assert_eq!(r_loc_off.status(), StatusCode::CONFLICT);
+
+        let r_upd_off =
+            trigger_update(State(Arc::clone(&st)), Path("n1".into()), HeaderMap::new()).await;
+        assert_eq!(r_upd_off.status(), StatusCode::CONFLICT);
+
+        // Online connection -> power & locate return 202 Accepted
+        let (tx, mut rx) = mpsc::channel(8);
+        let (ktx, _krx) = tokio::sync::oneshot::channel();
+        st.register_connection("n1", 1, tx, ktx);
+
+        let r_pwr_on = power_command(
+            State(Arc::clone(&st)),
+            Path("n1".into()),
+            HeaderMap::new(),
+            Json(PowerRequest {
+                action: PowerAction::Reboot,
+                relay_device_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_pwr_on.status(), StatusCode::ACCEPTED);
+        assert!(rx.recv().await.is_some());
+
+        let r_loc_on = locate_device(State(Arc::clone(&st)), Path("n1".into())).await;
+        assert_eq!(r_loc_on.status(), StatusCode::ACCEPTED);
+        assert!(rx.recv().await.is_some());
+
+        // Revoke -> 200, Unrevoke -> 200, missing -> 404
+        assert_eq!(
+            revoke_device(
+                State(Arc::clone(&st)),
+                Path("n1".into()),
+                HeaderMap::new(),
+                Some(Json(RevokeRequest {
+                    reason: Some("test".into())
+                }))
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            unrevoke_device(State(Arc::clone(&st)), Path("n1".into()), HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            revoke_device(
+                State(Arc::clone(&st)),
+                Path("missing".into()),
+                HeaderMap::new(),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // History & Audit endpoints return JSON arrays
+        let hist_resp = device_history(
+            State(Arc::clone(&st)),
+            Path("n1".into()),
+            "/api/v1/devices/n1/history?hours=24".parse().unwrap(),
+        )
+        .await
+        .into_response();
+        assert_eq!(hist_resp.status(), StatusCode::OK);
+        let audit_resp = list_audit(
+            State(Arc::clone(&st)),
+            "/api/v1/audit?device_id=n1&limit=10".parse().unwrap(),
+        )
+        .await
+        .into_response();
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+
+        // Delete -> 204 then 404
+        assert_eq!(
+            delete_device(State(Arc::clone(&st)), Path("n1".into()), HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            delete_device(State(st), Path("n1".into()), HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_events_streams_initial_snapshot_and_live_updates() {
+        use futures_util::StreamExt;
+        let st = test_state();
+        let resp = ui_events(State(Arc::clone(&st))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        let mut stream = resp.into_body().into_data_stream();
+        let snap = stream.next().await.unwrap().unwrap();
+        assert!(
+            std::str::from_utf8(&snap)
+                .unwrap()
+                .contains("\"type\":\"snapshot\"")
+        );
+
+        st.upsert_telemetry(
+            TelemetryPayload {
+                device_id: "sse1".into(),
+                hostname: "sse1".into(),
+                os: "Linux".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.1.0".into(),
+                binary_sha256: None,
+                kernel: None,
+                model: None,
+                default_kind: DeviceKind::Server,
+                network: None,
+                battery: None,
+                location: None,
+                footprint: None,
+                timestamp: now_unix_secs(),
+            },
+            None,
+        )
+        .unwrap();
+        let upd = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&upd)
+                .unwrap()
+                .contains("\"type\":\"device_updated\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_clear_pin_and_404_plus_manual_update_and_wol_202() {
+        let dir = std::env::temp_dir().join(format!("control-routes-ext-{}", std::process::id()));
+        let bin_dir = dir.join("bins");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin_path = bin_dir.join("control-agent-linux-x86_64");
+        std::fs::write(&bin_path, b"\x7fELFbin").unwrap();
+        std::fs::write(format!("{}.sig", bin_path.display()), "d".repeat(128)).unwrap();
+
+        let st = AppState::new(AppConfigMeta {
+            data_dir: dir.clone(),
+            binaries_dir: Some(bin_dir),
+            agent_url: None,
+            public_url: None,
+            step_ca_url: None,
+            device_domain: None,
+            allowed_issuer: None,
+            ota_pubkey: None,
+            auth_header_name: None,
+            canary_soak_secs: 300,
+            tls_enabled: false,
+            require_mtls: false,
+            seed_demo: false,
+            db: None,
+            initial_devices: None,
+            initial_revoked: None,
+        })
+        .unwrap();
+
+        // Missing device patch -> 404
+        assert_eq!(
+            patch_device(
+                State(Arc::clone(&st)),
+                Path("missing".into()),
+                Json(PatchDeviceRequest {
+                    name: Some("X".into()),
+                    kind: None,
+                    pin_lat: None,
+                    pin_lng: None,
+                    pin_label: None,
+                    clear_pin: false,
+                    canary: None,
+                })
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Upsert target & relay
+        for id in ["target", "relay"] {
+            st.upsert_telemetry(
+                TelemetryPayload {
+                    device_id: id.into(),
+                    hostname: id.into(),
+                    os: "Linux".into(),
+                    arch: "x86_64".into(),
+                    agent_version: "0.1.0".into(),
+                    binary_sha256: Some("old".into()),
+                    kernel: None,
+                    model: None,
+                    default_kind: DeviceKind::Server,
+                    network: Some(control_shared::NetworkInfo {
+                        local_ip: "192.168.1.5".into(),
+                        interface: "eth0".into(),
+                        connection_kind: control_shared::ConnectionKind::Ethernet,
+                        ssid: None,
+                        mac_address: Some("D8:BB:C1:4A:90:12".into()),
+                        broadcast_ip: Some("192.168.1.255".into()),
+                        subnet_prefix: Some("192.168.1.0/24".into()),
+                        vpn_ip: None,
+                    }),
+                    battery: None,
+                    location: None,
+                    footprint: None,
+                    timestamp: now_unix_secs(),
+                },
+                None,
+            )
+            .unwrap();
+        }
+
+        // Clear pin succeeds
+        assert_eq!(
+            patch_device(
+                State(Arc::clone(&st)),
+                Path("target".into()),
+                Json(PatchDeviceRequest {
+                    name: None,
+                    kind: None,
+                    pin_lat: None,
+                    pin_lng: None,
+                    pin_label: None,
+                    clear_pin: true,
+                    canary: None,
+                })
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let (ktx, _krx) = tokio::sync::oneshot::channel();
+        st.register_connection("relay", 1, tx, ktx);
+
+        // WoL relayed via online peer -> 202
+        let r_wol = power_command(
+            State(Arc::clone(&st)),
+            Path("target".into()),
+            HeaderMap::new(),
+            Json(PowerRequest {
+                action: PowerAction::Wake,
+                relay_device_id: Some("relay".into()),
+            }),
+        )
+        .await;
+        assert_eq!(r_wol.status(), StatusCode::ACCEPTED);
+        assert!(rx.recv().await.is_some());
+
+        // Trigger signed update on online relay -> 202
+        let r_upd = trigger_update(
+            State(Arc::clone(&st)),
+            Path("relay".into()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(r_upd.status(), StatusCode::ACCEPTED);
+        assert!(rx.recv().await.is_some());
+
+        // Missing file in stream_binary_response -> 404
+        let r_missing =
+            stream_binary_response(&dir.join("nonexistent"), None, &HeaderMap::new()).await;
+        assert_eq!(r_missing.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

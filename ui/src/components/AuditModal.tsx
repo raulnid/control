@@ -1,6 +1,14 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { CheckCircle2, Clock, RefreshCw, ShieldAlert, X, XCircle } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  RefreshCw,
+  ShieldAlert,
+  X,
+  XCircle,
+} from "lucide-react";
 import { fetchAuditLog } from "../api";
 import type { AuditEntry } from "../types";
 import { formatRelativeTime } from "../utils";
@@ -19,26 +27,47 @@ interface AuditModalProps {
 export function AuditModal({ onClose }: AuditModalProps) {
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const mountedRef = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  const load = () => {
+  const load = useCallback(() => {
     setLoading(true);
+    setError(null);
     fetchAuditLog(60)
       .then((list) => {
+        if (!mountedRef.current) return;
         setEntries(list);
         setNowMs(Date.now());
       })
-      .finally(() => setLoading(false));
-  };
+      .catch((err) => {
+        if (!mountedRef.current) return;
+        setError(err instanceof Error ? err.message : "Failed to load audit log");
+      })
+      .finally(() => {
+        if (mountedRef.current) setLoading(false);
+      });
+  }, []);
 
+  // Load once on mount (never re-triggered by parent re-renders or onClose reference changes)
   useEffect(() => {
+    mountedRef.current = true;
     load();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [load]);
+
+  // Keyboard Escape handler kept separate so it never reloads audit data
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
 
   return (
     <motion.div
@@ -89,7 +118,25 @@ export function AuditModal({ onClose }: AuditModalProps) {
         </div>
 
         <div className="flex-1 overflow-y-auto apple-scroll p-3.5 space-y-1.5">
-          {!loading && entries.length === 0 ? (
+          {error ? (
+            <div className="py-10 px-4 text-center space-y-3">
+              <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-[#FF3B30]/12 text-[#FF3B30]">
+                <AlertTriangle className="w-4 h-4" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-[13px] font-medium text-[#1C1C1E] dark:text-[#F5F5F7]">
+                  Could not load audit log
+                </p>
+                <p className="text-[11.5px] text-[#8E8E93]">{error}</p>
+              </div>
+              <button
+                onClick={load}
+                className="px-3.5 py-1.5 rounded-full text-[12px] font-medium bg-[#1C1C1E] dark:bg-[#F5F5F7] text-white dark:text-[#1C1C1E] hover:opacity-90 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : !loading && entries.length === 0 ? (
             <div className="py-12 text-center text-[12.5px] text-[#8E8E93]">
               No audit events recorded yet.
             </div>

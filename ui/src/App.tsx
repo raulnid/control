@@ -25,7 +25,7 @@ import type {
   ToastItem,
   UiEvent,
 } from "./types";
-import { sortDevices } from "./utils";
+import { applyUiEvent } from "./utils";
 
 export function App() {
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
@@ -106,25 +106,13 @@ export function App() {
       es.onmessage = (ev) => {
         try {
           const event = JSON.parse(ev.data) as UiEvent;
-          if (event.type === "snapshot") {
-            setDevices(sortDevices(event.devices));
-          } else if (event.type === "device_updated") {
-            setDevices((prev) => {
-              const idx = prev.findIndex((d) => d.id === event.device.id);
-              const next =
-                idx >= 0
-                  ? prev.map((d) => (d.id === event.device.id ? event.device : d))
-                  : [...prev, event.device];
-              return sortDevices(next);
-            });
-          } else if (event.type === "device_removed") {
-            setDevices((prev) => prev.filter((d) => d.id !== event.device_id));
+          if (event.type === "command_ack") {
+            pushToast(event.message, event.ok ? "success" : "error");
+            return;
+          }
+          setDevices((prev) => applyUiEvent(prev, event).devices);
+          if (event.type === "device_removed") {
             setSelectedId((prev) => (prev === event.device_id ? null : prev));
-          } else if (event.type === "command_ack") {
-            pushToast(
-              event.message,
-              event.ok ? "success" : "error"
-            );
           }
         } catch {
           // Ignore malformed event
@@ -307,7 +295,9 @@ export function App() {
 
   const handleToggleTheme = useCallback(() => setDark((d) => !d), []);
   const handleOpenAdd = useCallback(() => setAddModalOpen(true), []);
+  const handleCloseAdd = useCallback(() => setAddModalOpen(false), []);
   const handleOpenAudit = useCallback(() => setAuditModalOpen(true), []);
+  const handleCloseAudit = useCallback(() => setAuditModalOpen(false), []);
   const handleCloseInspector = useCallback(() => {
     setSelectedId(null);
     setPinningDevice(null);
@@ -323,6 +313,7 @@ export function App() {
       <MapCanvas
         devices={devices}
         selectedId={selectedId}
+        serverConnected={connected}
         sidebarOpen={!sidebarCollapsed}
         dark={dark}
         pinningDevice={pinningDevice}
@@ -330,6 +321,22 @@ export function App() {
         onPinPicked={handlePinPicked}
         focusTrigger={focusTrigger}
       />
+
+      {/* Disconnected Banner (prevents acting on stale online indicators) */}
+      <AnimatePresence>
+        {!connected && !pinningDevice && (
+          <motion.div
+            initial={{ opacity: 0, y: -16 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -16 }}
+            transition={{ type: "spring", stiffness: 420, damping: 32 }}
+            className="fixed top-4 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-full bg-[#FF9F0A] text-[#1C1C1E] shadow-xl flex items-center gap-2 text-[12.5px] font-semibold"
+          >
+            <span className="w-2 h-2 rounded-full bg-[#1C1C1E] animate-pulse" />
+            <span>Disconnected from server · status may be stale</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Pin-on-Map Floating Banner */}
       <AnimatePresence>
@@ -375,6 +382,7 @@ export function App() {
           <DeviceInspector
             device={selectedDevice}
             allDevices={devices}
+            serverConnected={connected}
             nowMs={nowMs}
             pinning={pinningDevice?.id === selectedDevice.id}
             onClose={handleCloseInspector}
@@ -400,7 +408,7 @@ export function App() {
         {addModalOpen && (
           <AddDeviceModal
             health={health}
-            onClose={() => setAddModalOpen(false)}
+            onClose={handleCloseAdd}
           />
         )}
       </AnimatePresence>
@@ -408,7 +416,7 @@ export function App() {
       {/* Audit Log Modal */}
       <AnimatePresence>
         {auditModalOpen && (
-          <AuditModal onClose={() => setAuditModalOpen(false)} />
+          <AuditModal onClose={handleCloseAudit} />
         )}
       </AnimatePresence>
 

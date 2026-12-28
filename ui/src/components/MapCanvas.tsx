@@ -1,7 +1,13 @@
 import { memo, useEffect, useRef } from "react";
 import maplibregl from "maplibre-gl";
 import type { DeviceRecord } from "../types";
-import { effectiveLocation } from "../utils";
+import {
+  createGeoCircle,
+  effectiveLocation,
+  escapeHtml,
+  getOpticalPadding,
+  isDeviceEffectivelyOnline,
+} from "../utils";
 import { deviceKindSvg } from "./DeviceIcon";
 
 const LIGHT_STYLE =
@@ -16,6 +22,7 @@ const ACCURACY_STROKE = "selected-accuracy-stroke";
 interface MapCanvasProps {
   devices: DeviceRecord[];
   selectedId: string | null;
+  serverConnected: boolean;
   sidebarOpen: boolean;
   dark: boolean;
   pinningDevice: DeviceRecord | null;
@@ -27,6 +34,7 @@ interface MapCanvasProps {
 export const MapCanvas = memo(function MapCanvas({
   devices,
   selectedId,
+  serverConnected,
   sidebarOpen,
   dark,
   pinningDevice,
@@ -176,9 +184,9 @@ export const MapCanvas = memo(function MapCanvas({
       const existing = markersRef.current.get(device.id);
       if (existing) {
         existing.setLngLat([loc.lng, loc.lat]);
-        updatePinElement(existing.getElement(), device, isSelected);
+        updatePinElement(existing.getElement(), device, isSelected, serverConnected);
       } else {
-        const el = createPinElement(device, isSelected, () => {
+        const el = createPinElement(device, isSelected, serverConnected, () => {
           onSelectRef.current(device.id);
         });
         const marker = new maplibregl.Marker({ element: el, anchor: "center" })
@@ -223,7 +231,7 @@ export const MapCanvas = memo(function MapCanvas({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [devices, selectedId]);
+  }, [devices, selectedId, serverConnected]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -251,45 +259,10 @@ export const MapCanvas = memo(function MapCanvas({
   );
 });
 
-function getOpticalPadding(sidebarOpen: boolean, inspectorOpen: boolean) {
-  const isWide = typeof window !== "undefined" && window.innerWidth >= 1024;
-  if (!isWide) return { top: 48, bottom: 48, left: 24, right: 24 };
-  return {
-    top: 56,
-    bottom: 56,
-    left: sidebarOpen ? 356 : 56,
-    right: inspectorOpen ? 380 : 56,
-  };
-}
-
-function createGeoCircle(
-  lng: number,
-  lat: number,
-  radiusMeters: number,
-  steps = 64
-): GeoJSON.Feature<GeoJSON.Polygon> {
-  const km = Math.min(radiusMeters, 8000) / 1000;
-  const coords: [number, number][] = [];
-  const distanceX = km / (111.32 * Math.cos((lat * Math.PI) / 180));
-  const distanceY = km / 110.574;
-
-  for (let i = 0; i <= steps; i++) {
-    const theta = (i / steps) * (2 * Math.PI);
-    coords.push([lng + distanceX * Math.cos(theta), lat + distanceY * Math.sin(theta)]);
-  }
-  return {
-    type: "Feature",
-    properties: {},
-    geometry: {
-      type: "Polygon",
-      coordinates: [coords],
-    },
-  };
-}
-
 function createPinElement(
   device: DeviceRecord,
   isSelected: boolean,
+  serverConnected: boolean,
   onClick: () => void
 ): HTMLDivElement {
   const root = document.createElement("div");
@@ -299,33 +272,37 @@ function createPinElement(
     e.stopPropagation();
     onClick();
   });
-  updatePinElement(root, device, isSelected);
+  updatePinElement(root, device, isSelected, serverConnected);
   return root;
 }
 
-function updatePinElement(
+export function updatePinElement(
   root: HTMLElement,
   device: DeviceRecord,
-  isSelected: boolean
+  isSelected: boolean,
+  serverConnected: boolean
 ) {
-  const sig = `${device.name}|${device.kind}|${device.online ? 1 : 0}|${isSelected ? 1 : 0}|${device.battery?.percent ?? ""}`;
+  const online = isDeviceEffectivelyOnline(device, serverConnected);
+  const sig = `${device.name}|${device.kind}|${online ? 1 : 0}|${serverConnected ? 1 : 0}|${isSelected ? 1 : 0}|${device.battery?.percent ?? ""}`;
   if (root.dataset.sig === sig) {
     return;
   }
   root.dataset.sig = sig;
-  root.style.zIndex = isSelected ? "30" : device.online ? "20" : "10";
+  root.style.zIndex = isSelected ? "30" : online ? "20" : "10";
 
-  const ringHtml = device.online
+  const ringHtml = online
     ? `<span class="pin-pulse absolute inset-0 rounded-[15px] bg-[#34C759]/35 pointer-events-none"></span>`
     : "";
 
-  const dotColor = device.online
-    ? "bg-[#34C759] ring-2 ring-white dark:ring-[#1C1C1E]"
-    : "bg-[#AEAEB2] dark:bg-[#636366] ring-2 ring-white dark:ring-[#1C1C1E]";
+  const dotColor = !serverConnected
+    ? "bg-[#FF9F0A] ring-2 ring-white dark:ring-[#1C1C1E]"
+    : online
+      ? "bg-[#34C759] ring-2 ring-white dark:ring-[#1C1C1E]"
+      : "bg-[#AEAEB2] dark:bg-[#636366] ring-2 ring-white dark:ring-[#1C1C1E]";
 
   const cardClasses = isSelected
     ? "scale-[1.12] bg-[#1C1C1E] text-white dark:bg-[#F2F2F7] dark:text-[#1C1C1E] ring-[5px] ring-black/10 dark:ring-white/15 shadow-[0_14px_30px_-6px_rgba(0,0,0,0.35)]"
-    : device.online
+    : online
       ? "bg-white/92 dark:bg-[#2C2C2E]/92 text-[#1C1C1E] dark:text-[#F5F5F7] border border-black/[0.08] dark:border-white/[0.12] shadow-[0_8px_22px_-4px_rgba(0,0,0,0.16)] group-hover:scale-[1.07]"
       : "bg-white/82 dark:bg-[#2C2C2E]/78 text-[#8E8E93] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_6px_16px_-4px_rgba(0,0,0,0.12)] group-hover:scale-[1.06]";
 
@@ -348,13 +325,4 @@ function updatePinElement(
       <span>${safeName}</span>${batHtml}
     </div>
   `;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }

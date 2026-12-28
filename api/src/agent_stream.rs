@@ -38,6 +38,12 @@ impl Stream for ReceiverStream {
 pub async fn handle_agent_stream(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let peer_identity = req.extensions().get::<PeerIdentity>().cloned();
 
+    // Defense in depth: when mTLS is required, NEVER fall back to untrusted X-Device-Id headers.
+    if state.require_mtls && peer_identity.is_none() {
+        eprintln!("[control-api] rejected non-mTLS agent stream (client certificate required)");
+        return (StatusCode::FORBIDDEN, "client certificate required").into_response();
+    }
+
     // When mTLS is active, derive the authoritative device_id directly from the verified
     // client certificate CN (and enforce device_domain, allowed_issuer, and revocation).
     let initial_device_id = if let Some(ref peer) = peer_identity {
@@ -362,9 +368,10 @@ fn process_agent_frame(
             ok,
             message,
         } => {
-            let dev_id = active_device_id
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string());
+            let Some(dev_id) = active_device_id.clone() else {
+                eprintln!("[control-api] ignored command result before device identification");
+                return true;
+            };
             eprintln!(
                 "[control-api] command result dev={dev_id} id={command_id} ok={ok} msg={message}"
             );
@@ -372,4 +379,373 @@ fn process_agent_frame(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppConfigMeta;
+    use control_shared::{DeviceKind, TelemetryPayload};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn mk_state(require_mtls: bool) -> Arc<AppState> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "control-astream-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        AppState::new(AppConfigMeta {
+            data_dir: dir,
+            binaries_dir: None,
+            agent_url: None,
+            public_url: None,
+            step_ca_url: None,
+            device_domain: Some("devices.example.com".into()),
+            allowed_issuer: None,
+            ota_pubkey: None,
+            auth_header_name: None,
+            canary_soak_secs: 300,
+            tls_enabled: require_mtls,
+            require_mtls,
+            seed_demo: false,
+            db: None,
+            initial_devices: None,
+            initial_revoked: None,
+        })
+        .unwrap()
+    }
+
+    fn mk_payload(id: &str) -> TelemetryPayload {
+        TelemetryPayload {
+            device_id: id.into(),
+            hostname: id.into(),
+            os: "Linux".into(),
+            arch: "x86_64".into(),
+            agent_version: "0.1.0".into(),
+            binary_sha256: None,
+            kernel: None,
+            model: None,
+            default_kind: DeviceKind::Server,
+            network: None,
+            battery: None,
+            location: None,
+            footprint: None,
+            timestamp: now_unix_secs(),
+        }
+    }
+
+    fn mk_peer(cn: &str) -> PeerIdentity {
+        PeerIdentity {
+            cn: Some(cn.into()),
+            subject: cn.into(),
+            serial_hex: Some("aa:bb".into()),
+            issuer: Some("Homelab CA".into()),
+            not_after: Some(now_unix_secs() + 86400),
+            dns_sans: vec![cn.into()],
+            client_auth_eku: true,
+        }
+    }
+
+    // --- ReceiverStream::poll_next (2 tests) ---
+    #[tokio::test]
+    async fn receiver_stream_yields_messages_and_ends_on_close() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Bytes::from_static(b"one\n")).await.unwrap();
+        tx.send(Bytes::from_static(b"two\n")).await.unwrap();
+        drop(tx);
+        let mut s = ReceiverStream { rx };
+        assert_eq!(
+            s.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"one\n")
+        );
+        assert_eq!(
+            s.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"two\n")
+        );
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn receiver_stream_returns_none_immediately_when_empty_closed() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let mut s = ReceiverStream { rx };
+        assert!(s.next().await.is_none());
+    }
+
+    // --- handle_agent_stream (C3 + revoked + valid: 4 tests) ---
+    #[tokio::test]
+    async fn handle_agent_stream_rejects_missing_peer_when_mtls_required_c3() {
+        let st = mk_state(true);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/agent/stream")
+            .header("x-device-id", "spoofed")
+            .body(Body::empty())
+            .unwrap();
+        let resp = handle_agent_stream(State(st), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn handle_agent_stream_rejects_revoked_and_wrong_domain_certs() {
+        let st = mk_state(true);
+        let peer = mk_peer("node1.devices.example.com");
+        st.upsert_telemetry(mk_payload("node1"), Some(&peer))
+            .unwrap();
+        st.revoke_device("node1", "admin", None).await.unwrap();
+
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/agent/stream")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(peer);
+        let resp = handle_agent_stream(State(Arc::clone(&st)), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let mut req_bad_dom = Request::builder()
+            .method("POST")
+            .uri("/api/v1/agent/stream")
+            .body(Body::empty())
+            .unwrap();
+        req_bad_dom
+            .extensions_mut()
+            .insert(mk_peer("postgres.db.example.com"));
+        let resp2 = handle_agent_stream(State(st), req_bad_dom).await;
+        assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn handle_agent_stream_accepts_authorized_mtls_and_streams_ack() {
+        let st = mk_state(true);
+        let hello = serde_json::to_string(&AgentFrame::Hello(mk_payload("ignored-spoof"))).unwrap();
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/agent/stream")
+            .body(Body::from(format!("{hello}\n")))
+            .unwrap();
+        req.extensions_mut()
+            .insert(mk_peer("node1.devices.example.com"));
+
+        let resp = handle_agent_stream(State(Arc::clone(&st)), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert!(
+            std::str::from_utf8(&first)
+                .unwrap()
+                .contains("\"type\":\"ack\"")
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Authoritative ID came from cert CN ("node1"), NOT from payload ("ignored-spoof")
+        assert!(st.get_device("node1").is_some());
+        assert!(st.get_device("ignored-spoof").is_none());
+    }
+
+    #[tokio::test]
+    async fn handle_agent_stream_rejects_bad_header_in_non_mtls_mode() {
+        let st = mk_state(false);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/agent/stream")
+            .header("x-device-id", "../evil")
+            .body(Body::empty())
+            .unwrap();
+        let resp = handle_agent_stream(State(st), req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // --- bind_or_verify_device_id (3 tests) ---
+    #[test]
+    fn bind_or_verify_device_id_binds_once_and_blocks_mid_stream_spoof() {
+        let st = mk_state(false);
+        let (tx, _rx) = mpsc::channel(4);
+        let (ktx, _krx) = oneshot::channel();
+        let mut ktx_opt = Some(ktx);
+        let mut active = None;
+
+        assert!(bind_or_verify_device_id(
+            "node1",
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None
+        ));
+        assert_eq!(active.as_deref(), Some("node1"));
+        assert!(bind_or_verify_device_id(
+            "node1",
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None
+        ));
+        // Mid-stream switch to another device_id MUST fail
+        assert!(!bind_or_verify_device_id(
+            "node2",
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None
+        ));
+    }
+
+    #[test]
+    fn bind_or_verify_device_id_rejects_invalid_id_and_wrong_cert_owner() {
+        let st = mk_state(true);
+        st.claim_device_ownership("node1", "node1.devices.example.com")
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let (ktx, _krx) = oneshot::channel();
+        let mut ktx_opt = Some(ktx);
+        let mut active = None;
+
+        assert!(!bind_or_verify_device_id(
+            "../bad",
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None
+        ));
+        let rogue = mk_peer("rogue.devices.example.com");
+        assert!(!bind_or_verify_device_id(
+            "node1",
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            Some(&rogue)
+        ));
+    }
+
+    // --- process_agent_frame (3 tests) ---
+    #[tokio::test]
+    async fn process_agent_frame_handles_hello_telemetry_heartbeat_and_command_result() {
+        let st = mk_state(false);
+        let (tx, _rx) = mpsc::channel(8);
+        let (ktx, _krx) = oneshot::channel();
+        let mut ktx_opt = Some(ktx);
+        let mut active = None;
+
+        // CommandResult before identification is safely ignored (C9)
+        assert!(process_agent_frame(
+            AgentFrame::CommandResult {
+                command_id: "cmd-x".into(),
+                ok: true,
+                message: "nope".into(),
+            },
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None,
+        ));
+
+        // Hello binds device and inserts telemetry
+        assert!(process_agent_frame(
+            AgentFrame::Hello(mk_payload("dev1")),
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None,
+        ));
+        assert_eq!(active.as_deref(), Some("dev1"));
+        assert!(st.get_device("dev1").is_some());
+
+        // Telemetry & Heartbeat update state
+        assert!(process_agent_frame(
+            AgentFrame::Telemetry(mk_payload("dev1")),
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None,
+        ));
+        assert!(process_agent_frame(
+            AgentFrame::Heartbeat {
+                timestamp: 100,
+                rss_kib: 1400
+            },
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None,
+        ));
+
+        // Authorized CommandResult updates audit entry
+        let cid = st.next_command_id();
+        st.register_pending_command(&cid, "dev1", "dev1");
+        st.record_audit(
+            "admin".into(),
+            "dev1".into(),
+            "reboot".into(),
+            Some(cid.clone()),
+            None,
+            "sent".into(),
+        );
+        assert!(process_agent_frame(
+            AgentFrame::CommandResult {
+                command_id: cid,
+                ok: true,
+                message: "ok".into(),
+            },
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut active,
+            None,
+        ));
+        assert_eq!(st.get_audit(Some("dev1"), 5).await[0].ok, Some(true));
+    }
+
+    #[test]
+    fn process_agent_frame_mtls_overrides_payload_device_id_and_rejects_unbound() {
+        let st = mk_state(true);
+        let peer = mk_peer("node1.devices.example.com");
+        let (tx, _rx) = mpsc::channel(4);
+        let mut ktx_opt = None;
+        let mut unbound: Option<String> = None;
+
+        // Unbound mTLS stream fails closed
+        assert!(!process_agent_frame(
+            AgentFrame::Hello(mk_payload("evil")),
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut unbound,
+            Some(&peer),
+        ));
+
+        let mut bound = Some("node1".to_string());
+        assert!(process_agent_frame(
+            AgentFrame::Telemetry(mk_payload("spoofed-in-body")),
+            &st,
+            1,
+            &tx,
+            &mut ktx_opt,
+            &mut bound,
+            Some(&peer),
+        ));
+        assert!(st.get_device("node1").is_some());
+        assert!(st.get_device("spoofed-in-body").is_none());
+    }
 }

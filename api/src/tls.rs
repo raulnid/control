@@ -221,6 +221,9 @@ pub fn extract_peer_identity(certs: &[CertificateDer<'_>]) -> Option<PeerIdentit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn mk_peer(cn: Option<&str>, issuer: Option<&str>, eku: bool) -> PeerIdentity {
         PeerIdentity {
@@ -234,6 +237,103 @@ mod tests {
         }
     }
 
+    fn gen_ca_and_leaf(cn: &str, eku: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "control-api-tls-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_key = dir.join("ca.key");
+        let ca_crt = dir.join("ca.crt");
+        let leaf_key = dir.join("leaf.key");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_crt = dir.join("leaf.crt");
+        let ext = dir.join("leaf.ext");
+        std::fs::write(
+            &ext,
+            format!(
+                "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage={eku}\nsubjectAltName=DNS:{cn}\n"
+            ),
+        )
+        .unwrap();
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                    ca_key.to_str().unwrap(),
+                    "-out",
+                    ca_crt.to_str().unwrap(),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=Homelab Devices Intermediate CA",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                    leaf_key.to_str().unwrap(),
+                    "-out",
+                    leaf_csr.to_str().unwrap(),
+                    "-subj",
+                    &format!("/CN={cn}"),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "x509",
+                    "-req",
+                    "-in",
+                    leaf_csr.to_str().unwrap(),
+                    "-CA",
+                    ca_crt.to_str().unwrap(),
+                    "-CAkey",
+                    ca_key.to_str().unwrap(),
+                    "-CAcreateserial",
+                    "-out",
+                    leaf_crt.to_str().unwrap(),
+                    "-days",
+                    "1",
+                    "-extfile",
+                    ext.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        (dir, ca_crt, leaf_crt, leaf_key)
+    }
+
+    // --- authorize_peer_device_id (3 tests) ---
     #[test]
     fn enforces_device_domain_eku_and_issuer() {
         let ok_peer = mk_peer(
@@ -251,13 +351,11 @@ mod tests {
             Ok("node1")
         );
 
-        // Wrong issuer rejected
         assert!(
             authorize_peer_device_id(&ok_peer, Some("devices.example.com"), Some("Other CA"))
                 .is_err()
         );
 
-        // Missing clientAuth EKU rejected
         let no_eku = mk_peer(Some("node1.devices.example.com"), None, false);
         assert!(authorize_peer_device_id(&no_eku, Some("devices.example.com"), None).is_err());
 
@@ -275,9 +373,98 @@ mod tests {
                 "expected rejection for CN '{bad_cn}'"
             );
         }
+    }
+
+    #[test]
+    fn authorize_peer_device_id_without_domain_and_san_fallback() {
+        let plain = mk_peer(Some("node1"), None, true);
+        assert_eq!(
+            authorize_peer_device_id(&plain, None, None).as_deref(),
+            Ok("node1")
+        );
+
+        let san_only = PeerIdentity {
+            cn: None,
+            subject: "dn:san".into(),
+            serial_hex: None,
+            issuer: None,
+            not_after: None,
+            dns_sans: vec!["node2.devices.example.com".into()],
+            client_auth_eku: true,
+        };
+        assert_eq!(
+            authorize_peer_device_id(&san_only, Some("devices.example.com"), None).as_deref(),
+            Ok("node2")
+        );
 
         let no_cn = mk_peer(None, None, true);
         assert!(authorize_peer_device_id(&no_cn, Some("devices.example.com"), None).is_err());
         assert!(authorize_peer_device_id(&no_cn, None, None).is_err());
+    }
+
+    // --- build_tls_acceptor (3 tests) ---
+    #[test]
+    fn build_tls_acceptor_returns_none_when_unset_and_errors_on_partial() {
+        let cfg = Config::parse_from(Vec::<String>::new(), |_| None).unwrap();
+        assert!(build_tls_acceptor(&cfg).unwrap().is_none());
+
+        let mut partial = cfg.clone();
+        partial.tls_cert = Some(PathBuf::from("/tmp/only-cert.pem"));
+        assert!(build_tls_acceptor(&partial).is_err());
+    }
+
+    #[test]
+    fn build_tls_acceptor_builds_tls_and_mtls_from_real_certs() {
+        let (dir, ca_crt, srv_crt, srv_key) = gen_ca_and_leaf("localhost", "serverAuth");
+        let mut cfg = Config::parse_from(Vec::<String>::new(), |_| None).unwrap();
+        cfg.tls_cert = Some(srv_crt);
+        cfg.tls_key = Some(srv_key);
+        assert!(build_tls_acceptor(&cfg).unwrap().is_some());
+
+        cfg.tls_client_ca = Some(ca_crt);
+        assert!(build_tls_acceptor(&cfg).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- extract_peer_identity (3 tests) ---
+    #[test]
+    fn extract_peer_identity_parses_real_x509_client_cert() {
+        let (dir, _ca, crt, _key) = gen_ca_and_leaf("node1.devices.example.com", "clientAuth");
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(File::open(&crt).unwrap()))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        let peer = extract_peer_identity(&certs).unwrap();
+        assert_eq!(peer.cn.as_deref(), Some("node1.devices.example.com"));
+        assert_eq!(
+            peer.issuer.as_deref(),
+            Some("Homelab Devices Intermediate CA")
+        );
+        assert!(peer.serial_hex.is_some());
+        assert!(peer.not_after.unwrap() > 1_700_000_000);
+        assert!(peer.client_auth_eku);
+        assert!(
+            peer.dns_sans
+                .contains(&"node1.devices.example.com".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_peer_identity_rejects_server_only_eku_and_handles_corrupt_der() {
+        let (dir, _ca, crt, _key) = gen_ca_and_leaf("srv.example.com", "serverAuth");
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(File::open(&crt).unwrap()))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        let peer = extract_peer_identity(&certs).unwrap();
+        assert!(!peer.client_auth_eku);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(extract_peer_identity(&[]).is_none());
+        let bad = [CertificateDer::from(vec![0x01, 0x02, 0x03])];
+        let fb = extract_peer_identity(&bad).unwrap();
+        assert!(fb.subject.starts_with("sha256:"));
+        assert!(!fb.client_auth_eku);
     }
 }

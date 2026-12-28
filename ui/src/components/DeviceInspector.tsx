@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
@@ -43,7 +43,9 @@ import {
   formatRelativeTime,
   formatRss,
   formatUptime,
+  isDeviceEffectivelyOnline,
   locationSourceLabel,
+  shouldClearPendingPowerConfirm,
 } from "../utils";
 import { DeviceIcon } from "./DeviceIcon";
 
@@ -57,6 +59,7 @@ const APPLE_SPRING = {
 interface DeviceInspectorProps {
   device: DeviceRecord | null;
   allDevices: DeviceRecord[];
+  serverConnected: boolean;
   nowMs: number;
   pinning: boolean;
   onClose: () => void;
@@ -78,6 +81,7 @@ interface DeviceInspectorProps {
 export const DeviceInspector = memo(function DeviceInspector({
   device,
   allDevices,
+  serverConnected,
   nowMs,
   pinning,
   onClose,
@@ -104,6 +108,7 @@ export const DeviceInspector = memo(function DeviceInspector({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [history, setHistory] = useState<TelemetrySample[]>([]);
+  const prevOnlineRef = useRef<boolean>(device?.online ?? false);
 
   useEffect(() => {
     setEditingName(false);
@@ -111,20 +116,49 @@ export const DeviceInspector = memo(function DeviceInspector({
     setPendingConfirm(null);
     setBusyAction(null);
     setHistory([]);
+    prevOnlineRef.current = device?.online ?? false;
     if (device) {
       setDraftName(device.name);
       let active = true;
-      fetchDeviceHistory(device.id, 24).then((samples) => {
-        if (active) setHistory(samples);
-      });
+      fetchDeviceHistory(device.id, 24)
+        .then((samples) => {
+          if (active) setHistory(samples);
+        })
+        .catch(() => {
+          if (active) setHistory([]);
+        });
       return () => {
         active = false;
       };
     }
   }, [device?.id]);
 
+  // Disarm armed power confirmations if the device drops/reboots or server connection is lost.
+  useEffect(() => {
+    const nextOnline = device?.online ?? false;
+    setPendingConfirm((cur) =>
+      shouldClearPendingPowerConfirm(
+        cur,
+        prevOnlineRef.current,
+        nextOnline,
+        serverConnected
+      )
+        ? null
+        : cur
+    );
+    prevOnlineRef.current = nextOnline;
+  }, [device?.online, serverConnected]);
+
+  // Auto-disarm any pending confirmation after 15 seconds so stale destructive prompts never linger.
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    const t = setTimeout(() => setPendingConfirm(null), 15_000);
+    return () => clearTimeout(t);
+  }, [pendingConfirm]);
+
   if (!device) return null;
 
+  const effectivelyOnline = isDeviceEffectivelyOnline(device, serverConnected);
   const loc = effectiveLocation(device);
   const hasMac = Boolean(device.network?.mac_address);
 
@@ -327,15 +361,19 @@ export const DeviceInspector = memo(function DeviceInspector({
                 <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-[#8E8E93]">
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
-                      device.online
-                        ? "bg-[#34C759]"
-                        : "bg-[#AEAEB2] dark:bg-[#636366]"
+                      !serverConnected
+                        ? "bg-[#FF9F0A] animate-pulse"
+                        : effectivelyOnline
+                          ? "bg-[#34C759]"
+                          : "bg-[#AEAEB2] dark:bg-[#636366]"
                     }`}
                   />
                   <span>
-                    {device.online
-                      ? "Online · mTLS Stream"
-                      : `Offline · ${formatRelativeTime(device.last_seen, nowMs)}`}
+                    {!serverConnected
+                      ? "Reconnecting · status stale"
+                      : effectivelyOnline
+                        ? "Online · mTLS Stream"
+                        : `Offline · ${formatRelativeTime(device.last_seen, nowMs)}`}
                   </span>
                 </div>
               </div>
@@ -359,7 +397,11 @@ export const DeviceInspector = memo(function DeviceInspector({
               Power & Control
             </div>
 
-            {!device.online ? (
+            {!serverConnected ? (
+              <div className="p-2.5 rounded-[12px] bg-[#FF9F0A]/12 border border-[#FF9F0A]/25 text-[11.5px] text-[#B45309] dark:text-[#FF9F0A]">
+                Server connection lost. Power controls are disabled until reconnected.
+              </div>
+            ) : !effectivelyOnline ? (
               <div className="space-y-1.5">
                 <motion.button
                   whileTap={{ scale: 0.98 }}
@@ -469,7 +511,8 @@ export const DeviceInspector = memo(function DeviceInspector({
             )}
 
             <AnimatePresence>
-              {pendingConfirm &&
+              {effectivelyOnline &&
+                pendingConfirm &&
                 pendingConfirm !== "delete" &&
                 pendingConfirm !== "revoke" && (
                 <motion.div

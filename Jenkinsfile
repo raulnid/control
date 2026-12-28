@@ -68,27 +68,57 @@ spec:
           sh '''
             set -eu
             SHORT_SHA="$(echo "${GIT_COMMIT}" | cut -c1-8)"
-            echo "Building ${IMAGE_REPO}:${SHORT_SHA} and ${IMAGE_REPO}:latest"
+            RAW_BRANCH="${BRANCH_NAME:-${GIT_BRANCH:-}}"
+            IS_MAIN="0"
+            if [ "${RAW_BRANCH}" = "main" ] || [ "${RAW_BRANCH}" = "origin/main" ] || [ "${RAW_BRANCH}" = "refs/heads/main" ]; then
+              IS_MAIN="1"
+            fi
 
-            /kaniko/executor \
-              --context="dir://${WORKSPACE}" \
-              --dockerfile="${WORKSPACE}/deploy/Dockerfile" \
-              --destination="${IMAGE_REPO}:${SHORT_SHA}" \
-              --destination="${IMAGE_REPO}:latest" \
-              --digest-file="${WORKSPACE}/.image-digest" \
-              --cache=true \
-              --cache-repo="${IMAGE_REPO}/cache" \
-              --snapshot-mode=redo \
-              --compressed-caching=false \
-              --use-new-run \
-              --label="org.opencontainers.image.source=https://github.com/raulnid/control" \
-              --label="org.opencontainers.image.revision=${GIT_COMMIT}"
+            if [ "${IS_MAIN}" = "1" ]; then
+              echo "Building main branch: ${IMAGE_REPO}:${SHORT_SHA} and ${IMAGE_REPO}:latest"
+              /kaniko/executor \
+                --context="dir://${WORKSPACE}" \
+                --dockerfile="${WORKSPACE}/deploy/Dockerfile" \
+                --destination="${IMAGE_REPO}:${SHORT_SHA}" \
+                --destination="${IMAGE_REPO}:latest" \
+                --digest-file="${WORKSPACE}/.image-digest" \
+                --cache=true \
+                --cache-repo="${IMAGE_REPO}/cache" \
+                --snapshot-mode=redo \
+                --compressed-caching=false \
+                --use-new-run \
+                --label="org.opencontainers.image.source=https://github.com/raulnid/control" \
+                --label="org.opencontainers.image.revision=${GIT_COMMIT}"
+            else
+              echo "Building non-main branch (${RAW_BRANCH:-unknown}): pushing ${IMAGE_REPO}:${SHORT_SHA} ONLY (no :latest, no GitOps)"
+              /kaniko/executor \
+                --context="dir://${WORKSPACE}" \
+                --dockerfile="${WORKSPACE}/deploy/Dockerfile" \
+                --destination="${IMAGE_REPO}:${SHORT_SHA}" \
+                --digest-file="${WORKSPACE}/.image-digest" \
+                --cache=true \
+                --cache-repo="${IMAGE_REPO}/cache" \
+                --snapshot-mode=redo \
+                --compressed-caching=false \
+                --use-new-run \
+                --label="org.opencontainers.image.source=https://github.com/raulnid/control" \
+                --label="org.opencontainers.image.revision=${GIT_COMMIT}"
+            fi
           '''
         }
       }
     }
 
     stage('Update Homelab GitOps') {
+      when {
+        anyOf {
+          branch 'main'
+          expression {
+            def b = env.BRANCH_NAME ?: env.GIT_BRANCH ?: ''
+            return b == 'main' || b == 'origin/main' || b == 'refs/heads/main'
+          }
+        }
+      }
       steps {
         withCredentials([
           usernamePassword(
@@ -100,6 +130,15 @@ spec:
           container(name: 'git', shell: '/bin/sh') {
             sh '''
               set -eu
+              RAW_BRANCH="${BRANCH_NAME:-${GIT_BRANCH:-}}"
+              case "${RAW_BRANCH}" in
+                main|origin/main|refs/heads/main) ;;
+                *)
+                  echo "Refusing GitOps deploy from non-main branch: ${RAW_BRANCH:-unknown}"
+                  exit 1
+                  ;;
+              esac
+
               SHORT_SHA="$(echo "${GIT_COMMIT}" | cut -c1-8)"
               DIGEST="$(xargs < "${WORKSPACE}/.image-digest")"
               NEW_IMAGE="${IMAGE_REPO}:${SHORT_SHA}@${DIGEST}"

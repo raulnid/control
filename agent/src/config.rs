@@ -1,3 +1,4 @@
+use crate::location::{is_loopback_host, parse_simple_url};
 use std::env;
 use std::path::PathBuf;
 
@@ -6,6 +7,8 @@ use std::path::PathBuf;
 pub struct Config {
     /// Base URL of the control API server, e.g. `http://127.0.0.1:8080` or `https://agent.control.example.com`.
     pub server_url: String,
+    /// Explicit opt-in required to allow plaintext `http://` to non-loopback servers.
+    pub allow_insecure_http: bool,
     /// Optional explicit device ID override (defaults to hashed machine-id).
     pub device_id: Option<String>,
     /// Telemetry check interval in seconds (only sends full payload on change; heartbeats otherwise).
@@ -43,8 +46,15 @@ pub struct Config {
 
 impl Config {
     pub fn from_env_and_args() -> Result<Self, String> {
-        let mut ota_pubkey_hex: Option<String> = env::var("CONTROL_OTA_PUBKEY")
-            .ok()
+        Self::parse_from(env::args().skip(1), |k| env::var(k).ok())
+    }
+
+    pub fn parse_from<I, F>(args_iter: I, env_get: F) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = String>,
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut ota_pubkey_hex: Option<String> = env_get("CONTROL_OTA_PUBKEY")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 option_env!("CONTROL_OTA_PUBKEY")
@@ -54,43 +64,40 @@ impl Config {
             });
 
         let mut cfg = Self {
-            server_url: env::var("CONTROL_SERVER")
-                .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
-            device_id: env::var("CONTROL_DEVICE_ID").ok().filter(|s| !s.is_empty()),
-            interval_secs: env_u64("CONTROL_INTERVAL_SECS", 10),
-            heartbeat_secs: env_u64("CONTROL_HEARTBEAT_SECS", 30),
-            location_interval_secs: env_u64("CONTROL_LOCATION_INTERVAL_SECS", 600),
-            static_location: env::var("CONTROL_LOCATION")
-                .ok()
+            server_url: env_get("CONTROL_SERVER")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string()),
+            allow_insecure_http: env_bool_from(&env_get, "CONTROL_ALLOW_INSECURE_HTTP"),
+            device_id: env_get("CONTROL_DEVICE_ID").filter(|s| !s.is_empty()),
+            interval_secs: env_u64_from(&env_get, "CONTROL_INTERVAL_SECS", 10),
+            heartbeat_secs: env_u64_from(&env_get, "CONTROL_HEARTBEAT_SECS", 30),
+            location_interval_secs: env_u64_from(&env_get, "CONTROL_LOCATION_INTERVAL_SECS", 600),
+            static_location: env_get("CONTROL_LOCATION")
                 .filter(|s| !s.is_empty())
                 .map(|s| parse_static_location(&s))
                 .transpose()?,
-            wps_url: env::var("CONTROL_WPS_URL")
-                .ok()
+            wps_url: env_get("CONTROL_WPS_URL")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://api.beacondb.net/v1/geolocate".to_string()),
-            disable_wps: env_bool("CONTROL_NO_WPS"),
-            disable_ip_geo: env_bool("CONTROL_NO_IP_GEO"),
-            tls_cert: env::var("CONTROL_TLS_CERT")
-                .ok()
+            disable_wps: env_bool_from(&env_get, "CONTROL_NO_WPS"),
+            disable_ip_geo: env_bool_from(&env_get, "CONTROL_NO_IP_GEO"),
+            tls_cert: env_get("CONTROL_TLS_CERT")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
-            tls_key: env::var("CONTROL_TLS_KEY")
-                .ok()
+            tls_key: env_get("CONTROL_TLS_KEY")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
-            tls_ca: env::var("CONTROL_TLS_CA")
-                .ok()
+            tls_ca: env_get("CONTROL_TLS_CA")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
-            dry_run_power: env_bool("CONTROL_DRY_RUN_POWER"),
-            lock_memory: env_bool("CONTROL_LOCK_MEMORY"),
-            disable_auto_update: env_bool("CONTROL_NO_AUTO_UPDATE"),
+            dry_run_power: env_bool_from(&env_get, "CONTROL_DRY_RUN_POWER"),
+            lock_memory: env_bool_from(&env_get, "CONTROL_LOCK_MEMORY"),
+            disable_auto_update: env_bool_from(&env_get, "CONTROL_NO_AUTO_UPDATE"),
             ota_pubkey: None,
             self_check: false,
         };
 
-        let mut args = env::args().skip(1);
+        let mut args = args_iter.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "-h" | "--help" => {
@@ -100,6 +107,7 @@ impl Config {
                 "-s" | "--server" => {
                     cfg.server_url = next_val(&mut args, "--server")?;
                 }
+                "--allow-insecure-http" => cfg.allow_insecure_http = true,
                 "--device-id" => {
                     cfg.device_id = Some(next_val(&mut args, "--device-id")?);
                 }
@@ -148,14 +156,17 @@ impl Config {
         }
 
         cfg.server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
-        if !cfg.server_url.starts_with("http://") && !cfg.server_url.starts_with("https://") {
-            return Err(format!(
-                "invalid --server URL '{}': must start with http:// or https://",
+        let (is_https, host, _port, _path) = parse_simple_url(&cfg.server_url).ok_or_else(|| {
+            format!(
+                "invalid --server URL '{}': must be a valid http:// or https:// URL without control characters",
                 cfg.server_url
+            )
+        })?;
+        if !is_https && !is_loopback_host(&host) && !cfg.allow_insecure_http {
+            return Err(format!(
+                "refusing unencrypted http:// server URL '{}' for remote host '{}' (use https:// or pass --allow-insecure-http for trusted LAN testing)",
+                cfg.server_url, host
             ));
-        }
-        if cfg.server_url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err("invalid whitespace/control characters in --server URL".to_string());
         }
 
         if let Some(ref id) = cfg.device_id
@@ -191,16 +202,13 @@ fn next_val(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Strin
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
-fn env_u64(key: &str, default: u64) -> u64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+fn env_u64_from<F: Fn(&str) -> Option<String>>(env_get: &F, key: &str, default: u64) -> u64 {
+    env_get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-fn env_bool(key: &str) -> bool {
+fn env_bool_from<F: Fn(&str) -> Option<String>>(env_get: &F, key: &str) -> bool {
     matches!(
-        env::var(key).ok().as_deref(),
+        env_get(key).as_deref(),
         Some("1" | "true" | "TRUE" | "yes" | "YES")
     )
 }
@@ -242,6 +250,7 @@ fn print_help() {
          \n\
          OPTIONS:\n\
            -s, --server <URL>           Control API base URL [env: CONTROL_SERVER, default: http://127.0.0.1:8080]\n\
+               --allow-insecure-http    Allow plaintext http:// to remote servers [env: CONTROL_ALLOW_INSECURE_HTTP]\n\
                --device-id <ID>         Override auto-generated stable device ID [env: CONTROL_DEVICE_ID]\n\
                --interval <SECS>        Local sensor poll interval [default: 10]\n\
                --heartbeat <SECS>       Heartbeat interval when idle [default: 30]\n\
@@ -278,23 +287,248 @@ pub fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    // --- Config::parse_from & from_env_and_args (7 tests) ---
+    #[test]
+    fn parse_from_defaults_to_loopback_http() {
+        let cfg = Config::parse_from(Vec::<String>::new(), |_| None).unwrap();
+        assert_eq!(cfg.server_url, "http://127.0.0.1:8080");
+        assert!(!cfg.allow_insecure_http);
+        assert_eq!(cfg.interval_secs, 10);
+        assert_eq!(cfg.heartbeat_secs, 30);
+        assert_eq!(cfg.location_interval_secs, 600);
+        assert!(cfg.ota_pubkey.is_none());
+    }
 
     #[test]
-    fn static_location_parsing() {
+    fn parse_from_rejects_remote_plaintext_http_by_default_c10() {
+        let err = Config::parse_from(args(&["--server", "http://192.168.1.10:8080"]), |_| None)
+            .unwrap_err();
+        assert!(err.contains("unencrypted http://"));
+    }
+
+    #[test]
+    fn parse_from_allows_remote_http_only_with_explicit_flag_and_allows_https_c10() {
+        let ok_http = Config::parse_from(
+            args(&[
+                "--server",
+                "http://192.168.1.10:8080/",
+                "--allow-insecure-http",
+            ]),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(ok_http.server_url, "http://192.168.1.10:8080");
+        assert!(ok_http.allow_insecure_http);
+
+        let ok_https = Config::parse_from(
+            args(&["--server", "https://agent.control.example.com/"]),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(ok_https.server_url, "https://agent.control.example.com");
+    }
+
+    #[test]
+    fn parse_from_reads_env_and_cli_overrides_all_flags() {
+        let pk_hex = "ab".repeat(32);
+        let env = env_map(&[
+            ("CONTROL_SERVER", "https://env.example.com"),
+            ("CONTROL_DEVICE_ID", "env-dev"),
+            ("CONTROL_INTERVAL_SECS", "15"),
+            ("CONTROL_HEARTBEAT_SECS", "45"),
+            ("CONTROL_LOCATION_INTERVAL_SECS", "120"),
+            ("CONTROL_NO_WPS", "true"),
+            ("CONTROL_NO_IP_GEO", "1"),
+            ("CONTROL_DRY_RUN_POWER", "yes"),
+            ("CONTROL_LOCK_MEMORY", "TRUE"),
+            ("CONTROL_NO_AUTO_UPDATE", "YES"),
+            ("CONTROL_OTA_PUBKEY", &pk_hex),
+        ]);
+        let cfg = Config::parse_from(
+            args(&[
+                "--device-id",
+                "cli-dev",
+                "--interval",
+                "0",
+                "--heartbeat",
+                "0",
+                "--location-interval",
+                "90",
+                "--location",
+                "40.4,-3.7,Lab",
+                "--wps-url",
+                "https://wps.example.com/v1",
+                "--tls-cert",
+                "/tmp/c.crt",
+                "--tls-key",
+                "/tmp/c.key",
+                "--tls-ca",
+                "/tmp/ca.crt",
+                "--self-check",
+            ]),
+            env,
+        )
+        .unwrap();
+        assert_eq!(cfg.device_id.as_deref(), Some("cli-dev"));
+        assert_eq!(cfg.interval_secs, 5); // 0 clamped to 5
+        assert_eq!(cfg.heartbeat_secs, 30); // 0 clamped to 30
+        assert_eq!(cfg.location_interval_secs, 90);
+        assert!(cfg.static_location.is_some());
+        assert_eq!(cfg.wps_url, "https://wps.example.com/v1");
+        assert!(cfg.disable_wps);
+        assert!(cfg.disable_ip_geo);
+        assert!(cfg.dry_run_power);
+        assert!(cfg.lock_memory);
+        assert!(cfg.disable_auto_update);
+        assert!(cfg.self_check);
+        assert_eq!(cfg.ota_pubkey, Some([0xab; 32]));
+        assert_eq!(cfg.tls_cert, Some(PathBuf::from("/tmp/c.crt")));
+        assert_eq!(cfg.tls_key, Some(PathBuf::from("/tmp/c.key")));
+        assert_eq!(cfg.tls_ca, Some(PathBuf::from("/tmp/ca.crt")));
+    }
+
+    #[test]
+    fn parse_from_rejects_bad_pubkey_bad_device_id_and_unknown_args() {
+        assert!(Config::parse_from(args(&["--ota-pubkey", "short"]), |_| None).is_err());
+        assert!(Config::parse_from(args(&["--device-id", "../evil"]), |_| None).is_err());
+        assert!(Config::parse_from(args(&["--bogus-flag"]), |_| None).is_err());
+        assert!(Config::parse_from(args(&["--server"]), |_| None).is_err());
+        assert!(Config::parse_from(args(&["--interval", "notnum"]), |_| None).is_err());
+        assert!(Config::parse_from(args(&["--server", "ftp://example.com"]), |_| None).is_err());
+    }
+
+    #[test]
+    fn from_env_and_args_callable_safely() {
+        // Under cargo test harness, env::args() includes test runner flags; verify it returns a Result without panicking.
+        let _ = Config::from_env_and_args();
+    }
+
+    // --- is_valid_device_id (2 tests) ---
+    #[test]
+    fn device_id_validation_accepts_safe_ids() {
+        assert!(is_valid_device_id("dev-1562f7f1890a"));
+        assert!(is_valid_device_id("node1.rack_2"));
+    }
+
+    #[test]
+    fn device_id_validation_blocks_header_injection() {
+        assert!(!is_valid_device_id(""));
+        assert!(!is_valid_device_id("dev-1\r\nX-Injected: true"));
+        assert!(!is_valid_device_id("../root"));
+        assert!(!is_valid_device_id(&"x".repeat(65)));
+    }
+
+    // --- next_val (2 tests) ---
+    #[test]
+    fn next_val_returns_next_argument() {
+        let mut it = args(&["val1", "val2"]).into_iter();
+        assert_eq!(next_val(&mut it, "--flag").unwrap(), "val1");
+        assert_eq!(next_val(&mut it, "--flag").unwrap(), "val2");
+    }
+
+    #[test]
+    fn next_val_errors_when_exhausted() {
+        let mut it = std::iter::empty::<String>();
+        let err = next_val(&mut it, "--server").unwrap_err();
+        assert!(err.contains("--server"));
+    }
+
+    // --- env_u64_from (2 tests) ---
+    #[test]
+    fn env_u64_from_parses_valid_numbers() {
+        let env = env_map(&[("NUM", "42")]);
+        assert_eq!(env_u64_from(&env, "NUM", 10), 42);
+    }
+
+    #[test]
+    fn env_u64_from_falls_back_on_missing_or_invalid() {
+        let env = env_map(&[("BAD", "abc")]);
+        assert_eq!(env_u64_from(&env, "BAD", 10), 10);
+        assert_eq!(env_u64_from(&env, "MISSING", 99), 99);
+    }
+
+    // --- env_bool_from (2 tests) ---
+    #[test]
+    fn env_bool_from_recognizes_truthy_values() {
+        for v in ["1", "true", "TRUE", "yes", "YES"] {
+            let env = env_map(&[("FLAG", v)]);
+            assert!(env_bool_from(&env, "FLAG"), "expected true for {v}");
+        }
+    }
+
+    #[test]
+    fn env_bool_from_rejects_falsy_and_missing() {
+        for v in ["0", "false", "no", ""] {
+            let env = env_map(&[("FLAG", v)]);
+            assert!(!env_bool_from(&env, "FLAG"), "expected false for {v}");
+        }
+        assert!(!env_bool_from(&|_| None, "MISSING"));
+    }
+
+    // --- parse_static_location (3 tests) ---
+    #[test]
+    fn static_location_parsing_with_and_without_label() {
         let (lat, lng, lbl) = parse_static_location("40.4168, -3.7038, Home").unwrap();
         assert!((lat - 40.4168).abs() < 1e-6);
         assert!((lng - -3.7038).abs() < 1e-6);
         assert_eq!(lbl.as_deref(), Some("Home"));
 
-        assert!(parse_static_location("NaN,0").is_err());
-        assert!(parse_static_location("95.0,0").is_err());
-        assert!(parse_static_location("10.0,190.0").is_err());
+        let (lat2, lng2, lbl2) = parse_static_location("-33.86, 151.20").unwrap();
+        assert!((lat2 - -33.86).abs() < 1e-6);
+        assert!((lng2 - 151.20).abs() < 1e-6);
+        assert!(lbl2.is_none());
     }
 
     #[test]
-    fn device_id_validation_blocks_header_injection() {
-        assert!(is_valid_device_id("dev-1562f7f1890a"));
-        assert!(!is_valid_device_id("dev-1\r\nX-Injected: true"));
-        assert!(!is_valid_device_id("../root"));
+    fn static_location_rejects_invalid_and_out_of_range() {
+        assert!(parse_static_location("NaN,0").is_err());
+        assert!(parse_static_location("95.0,0").is_err());
+        assert!(parse_static_location("10.0,190.0").is_err());
+        assert!(parse_static_location("onlylat").is_err());
+        assert!(parse_static_location("bad,0").is_err());
+    }
+
+    #[test]
+    fn static_location_clamps_long_labels() {
+        let long = "x".repeat(200);
+        let (_, _, lbl) = parse_static_location(&format!("1.0,2.0,{long}")).unwrap();
+        assert_eq!(lbl.unwrap().len(), 128);
+    }
+
+    // --- print_help (2 tests) ---
+    #[test]
+    fn print_help_runs_cleanly() {
+        print_help();
+        print_help();
+    }
+
+    // --- parse_hex_32 (2 tests) ---
+    #[test]
+    fn parse_hex_32_decodes_valid_keys() {
+        let key = parse_hex_32(&format!("  {}  ", "0f".repeat(32))).unwrap();
+        assert_eq!(key, [0x0f; 32]);
+        let key_upper = parse_hex_32(&"AB".repeat(32)).unwrap();
+        assert_eq!(key_upper, [0xab; 32]);
+    }
+
+    #[test]
+    fn parse_hex_32_rejects_wrong_length_or_non_hex() {
+        assert!(parse_hex_32("deadbeef").is_none());
+        assert!(parse_hex_32(&"a".repeat(65)).is_none());
+        assert!(parse_hex_32(&format!("{}zz", "a".repeat(62))).is_none());
     }
 }

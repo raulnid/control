@@ -54,7 +54,9 @@ fn main() {
         updater::OtaBootState::Normal => false,
         updater::OtaBootState::PendingConfirmation => {
             eprintln!(
-                "[control-agent] newly updated binary awaiting ServerFrame::Ack confirmation (60s rollback deadline)"
+                "[control-agent] newly updated binary awaiting {}s healthy stream soak ({}s rollback deadline)",
+                updater::OTA_HEALTHY_SOAK_SECS,
+                updater::OTA_ROLLBACK_DEADLINE_SECS
             );
             true
         }
@@ -95,7 +97,7 @@ fn main() {
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
         let started = Instant::now();
-        match stream::run_session(&cfg, &mut state, &SHUTDOWN, &mut ota_pending) {
+        match stream::run_session(&cfg, &mut state, &SHUTDOWN, &mut ota_pending, boot_time) {
             Ok(()) => break,
             Err(err) => {
                 if started.elapsed() > Duration::from_secs(30) {
@@ -105,9 +107,14 @@ fn main() {
             }
         }
 
-        if ota_pending && boot_time.elapsed() >= Duration::from_secs(60) {
+        if updater::should_rollback_ota(
+            ota_pending,
+            boot_time.elapsed(),
+            Duration::from_secs(updater::OTA_ROLLBACK_DEADLINE_SECS),
+        ) {
             eprintln!(
-                "[control-agent] updated binary failed to confirm health within 60s; rolling back to previous version"
+                "[control-agent] updated binary failed to confirm health within {}s; rolling back to previous version",
+                updater::OTA_ROLLBACK_DEADLINE_SECS
             );
             if let Err(e) = updater::rollback_to_previous() {
                 eprintln!("[control-agent] rollback failed: {e}");
@@ -122,5 +129,27 @@ fn main() {
         }
 
         backoff_secs = (backoff_secs * 2).min(30);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_signal_sets_shutdown_flag() {
+        SHUTDOWN.store(false, Ordering::Relaxed);
+        handle_signal(libc::SIGTERM);
+        assert!(SHUTDOWN.load(Ordering::Relaxed));
+        SHUTDOWN.store(false, Ordering::Relaxed);
+        handle_signal(libc::SIGINT);
+        assert!(SHUTDOWN.load(Ordering::Relaxed));
+        SHUTDOWN.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn install_signal_handlers_is_idempotent() {
+        install_signal_handlers();
+        install_signal_handlers();
     }
 }

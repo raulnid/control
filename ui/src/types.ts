@@ -122,6 +122,12 @@ export type PowerAction =
 export type UiEvent =
   | { type: "snapshot"; devices: DeviceRecord[] }
   | { type: "device_updated"; device: DeviceRecord }
+  | {
+      type: "device_heartbeat";
+      device_id: string;
+      last_seen: number;
+      rss_kib: number;
+    }
   | { type: "device_removed"; device_id: string }
   | {
       type: "command_ack";

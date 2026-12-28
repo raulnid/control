@@ -16,11 +16,17 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_UPDATE_BINARY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHUNK_HEADER_LEN: usize = 128;
 const MAX_PENDING_ATTEMPTS: u32 = 2;
+const UPDATE_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const UPDATE_BODY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Minimum stable post-Ack streaming soak before committing a newly updated binary.
+pub const OTA_HEALTHY_SOAK_SECS: u64 = 30;
+/// Maximum time from boot for a newly updated binary to complete its healthy soak before rollback.
+pub const OTA_ROLLBACK_DEADLINE_SECS: u64 = 90;
 pub const OTA_SIG_DOMAIN: &[u8] = b"control-agent-ota-v1:";
 
 pub struct Sha256 {
@@ -251,6 +257,84 @@ fn rollback_at(exe_path: &Path, prev_path: &Path, pending_path: &Path) -> Result
     Ok(())
 }
 
+/// Decide whether a pending OTA binary has proven healthy enough to commit (remove `.ota-pending`).
+/// Requires `ServerFrame::Ack`, at least one healthy post-Hello telemetry/heartbeat/ping cycle,
+/// AND continuous session stability for `min_soak` (default 30s).
+pub fn should_confirm_ota(
+    ota_pending: bool,
+    ack_received: bool,
+    healthy_cycles: u32,
+    connected_for: Duration,
+    min_soak: Duration,
+) -> bool {
+    ota_pending && ack_received && healthy_cycles >= 1 && connected_for >= min_soak
+}
+
+/// Decide whether a pending OTA binary has exceeded its boot rollback deadline without confirming.
+pub fn should_rollback_ota(ota_pending: bool, boot_elapsed: Duration, deadline: Duration) -> bool {
+    ota_pending && boot_elapsed >= deadline
+}
+
+/// Back up `exe_path` to `.prev` and atomically write `.ota-pending` (`0\n`).
+/// Fail-closed: returns `Err` if EITHER backup or pending marker cannot be durably written,
+/// preventing an unrecoverable binary overwrite without rollback safety.
+pub fn stage_backup_and_mark_pending(exe_path: &Path) -> Result<(), String> {
+    let parent = exe_path
+        .parent()
+        .ok_or_else(|| "cannot determine executable directory for OTA backup".to_string())?;
+    let (prev_path, pending_path) = ota_sidecar_paths(exe_path)
+        .ok_or_else(|| "cannot determine OTA backup sidecar paths".to_string())?;
+
+    let prev_tmp = parent.join(format!(".control-agent.prev.{}", std::process::id()));
+    let _ = fs::remove_file(&prev_tmp);
+    fs::copy(exe_path, &prev_tmp)
+        .map_err(|e| format!("failed to copy current binary for rollback backup: {e}"))?;
+    {
+        let f = OpenOptions::new()
+            .write(true)
+            .open(&prev_tmp)
+            .map_err(|e| format!("failed to open backup for sync: {e}"))?;
+        f.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&prev_tmp);
+            format!("failed to fsync rollback backup: {e}")
+        })?;
+    }
+    #[cfg(unix)]
+    if let Err(e) = fs::set_permissions(&prev_tmp, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&prev_tmp);
+        return Err(format!("failed to chmod rollback backup: {e}"));
+    }
+    if let Err(e) = fs::rename(&prev_tmp, &prev_path) {
+        let _ = fs::remove_file(&prev_tmp);
+        return Err(format!(
+            "failed to install rollback backup {}: {e}",
+            prev_path.display()
+        ));
+    }
+
+    let pending_tmp = parent.join(format!(".control-agent.pending.{}", std::process::id()));
+    let _ = fs::remove_file(&pending_tmp);
+    let write_res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pending_tmp)?;
+        f.write_all(b"0\n")?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&pending_tmp);
+        return Err(format!("failed to write OTA pending marker: {e}"));
+    }
+    if let Err(e) = fs::rename(&pending_tmp, &pending_path) {
+        let _ = fs::remove_file(&pending_tmp);
+        return Err(format!("failed to install OTA pending marker: {e}"));
+    }
+
+    Ok(())
+}
+
 /// Inspect pending OTA marker on startup. If a newly updated binary crashed repeatedly
 /// before confirming health, atomically restore `.prev` so systemd launches the prior version.
 pub fn check_pending_ota_on_startup() -> OtaBootState {
@@ -398,10 +482,14 @@ pub fn perform_self_update(
         Box::new(s)
     };
 
-    // Read HTTP response headers
+    // Read HTTP response headers with a hard overall deadline
+    let header_deadline = Instant::now() + UPDATE_HEADER_TIMEOUT;
     let mut head_buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 8192];
     let header_end = loop {
+        if Instant::now() >= header_deadline {
+            return Err("timed out reading update HTTP response headers".to_string());
+        }
         let n = reader
             .read(&mut chunk)
             .map_err(|e| format!("read update headers: {e}"))?;
@@ -468,9 +556,10 @@ pub fn perform_self_update(
         Ok(())
     };
 
+    let body_deadline = Instant::now() + UPDATE_BODY_TIMEOUT;
     let initial_body = &head_buf[header_end + 4..];
     let stream_result: Result<(), String> = if is_chunked {
-        stream_chunked_body(initial_body, &mut *reader, &mut |piece| {
+        stream_chunked_body(initial_body, &mut *reader, body_deadline, &mut |piece| {
             write_piece(
                 piece,
                 &mut out_file,
@@ -490,6 +579,10 @@ pub fn perform_self_update(
             &mut total_bytes,
         );
         while r.is_ok() {
+            if Instant::now() >= body_deadline {
+                r = Err("timed out downloading update binary".to_string());
+                break;
+            }
             match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -568,16 +661,12 @@ pub fn perform_self_update(
     }
 
     // Back up current known-good binary to `.prev` and write pending-confirmation marker for rollback.
-    if let Some((prev_path, pending_path)) = ota_sidecar_paths(&exe_path) {
-        let prev_tmp = parent.join(format!(".control-agent.prev.{}", std::process::id()));
-        if fs::copy(&exe_path, &prev_tmp).is_ok() {
-            #[cfg(unix)]
-            let _ = fs::set_permissions(&prev_tmp, fs::Permissions::from_mode(0o755));
-            let _ = fs::rename(&prev_tmp, &prev_path);
-        } else {
-            let _ = fs::remove_file(&prev_tmp);
-        }
-        let _ = fs::write(&pending_path, b"0\n");
+    // Fail-closed: NEVER overwrite the running binary if backup or pending marker creation fails.
+    if let Err(e) = stage_backup_and_mark_pending(&exe_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "refusing to install update without rollback backup ({e})"
+        ));
     }
 
     // Atomic POSIX rename over the running executable (kernel keeps old inode mapped until exit)
@@ -596,6 +685,7 @@ pub fn perform_self_update(
 fn stream_chunked_body<F: FnMut(&[u8]) -> Result<(), String>>(
     initial: &[u8],
     reader: &mut dyn Read,
+    deadline: Instant,
     on_data: &mut F,
 ) -> Result<(), String> {
     let mut raw = initial.to_vec();
@@ -656,6 +746,9 @@ fn stream_chunked_body<F: FnMut(&[u8]) -> Result<(), String>>(
             cursor = 0;
         }
 
+        if Instant::now() >= deadline {
+            return Err("timed out downloading chunked update binary".to_string());
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("read chunked update body: {e}"))?;
@@ -669,23 +762,52 @@ fn stream_chunked_body<F: FnMut(&[u8]) -> Result<(), String>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::io::Cursor;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
 
-    #[test]
-    fn validates_update_paths_strictly() {
-        assert!(is_valid_update_path("/api/v1/agent/binary/x86_64"));
-        assert!(is_valid_update_path("/api/v1/agent/binary/aarch64"));
-        assert!(!is_valid_update_path(
-            "/api/v1/agent/binary/../../etc/passwd"
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "control-upd-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        assert!(!is_valid_update_path(
-            "/api/v1/agent/binary/x86_64\r\nHost: evil"
-        ));
-        assert!(!is_valid_update_path("/api/v1/agent/binary/x86_64?foo=bar"));
-        assert!(!is_valid_update_path("/downloads/control-agent"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
+    fn mk_keypair() -> (Ed25519KeyPair, [u8; 32]) {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (kp, pubkey)
+    }
+
+    fn sign_digest(kp: &Ed25519KeyPair, digest_hex: &str) -> String {
+        let digest = decode_hex::<32>(digest_hex).unwrap();
+        let mut msg = Vec::new();
+        msg.extend_from_slice(OTA_SIG_DOMAIN);
+        msg.extend_from_slice(&digest);
+        kp.sign(&msg)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    // --- Sha256::new, update, compress, finalize_hex (3 tests) ---
     #[test]
-    fn sha256_matches_nist_vector() {
+    fn sha256_matches_nist_empty_and_abc() {
+        assert_eq!(
+            Sha256::new().finalize_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
         let mut h = Sha256::new();
         h.update(b"abc");
         assert_eq!(
@@ -695,49 +817,138 @@ mod tests {
     }
 
     #[test]
-    fn constant_time_hex_comparison() {
-        let a = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let b = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
-        let c = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
-        assert!(constant_time_eq_ascii_ignore_case(a, b));
-        assert!(!constant_time_eq_ascii_ignore_case(a, c));
+    fn sha256_handles_multi_block_and_boundary_splits() {
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let mut h = Sha256::new();
+        h.update(&msg[..7]);
+        h.update(&msg[7..]);
+        assert_eq!(
+            h.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 
     #[test]
-    fn ed25519_ota_signature_verification() {
-        use ring::rand::SystemRandom;
-        use ring::signature::{Ed25519KeyPair, KeyPair};
+    fn sha256_exact_64_byte_block() {
+        let mut h = Sha256::new();
+        h.update(&[b'a'; 64]);
+        assert_eq!(
+            h.finalize_hex(),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+    }
 
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+    // --- is_valid_update_path (2 tests) ---
+    #[test]
+    fn validates_update_paths_accepts_known_arches() {
+        assert!(is_valid_update_path("/api/v1/agent/binary/x86_64"));
+        assert!(is_valid_update_path("/api/v1/agent/binary/aarch64"));
+    }
 
-        let digest_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let digest = decode_hex::<32>(digest_hex).unwrap();
-        let mut msg = Vec::new();
-        msg.extend_from_slice(OTA_SIG_DOMAIN);
-        msg.extend_from_slice(&digest);
-        let sig = kp.sign(&msg);
-        let sig_hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    #[test]
+    fn validates_update_paths_rejects_traversal_and_injection() {
+        assert!(!is_valid_update_path(
+            "/api/v1/agent/binary/../../etc/passwd"
+        ));
+        assert!(!is_valid_update_path(
+            "/api/v1/agent/binary/x86_64\r\nHost: evil"
+        ));
+        assert!(!is_valid_update_path("/api/v1/agent/binary/x86_64?foo=bar"));
+        assert!(!is_valid_update_path("/downloads/control-agent"));
+        assert!(!is_valid_update_path("/api/v1/agent/binary/"));
+        assert!(!is_valid_update_path(&format!(
+            "/api/v1/agent/binary/{}",
+            "a".repeat(33)
+        )));
+    }
 
-        assert!(verify_ota_signature(&pubkey, digest_hex, &sig_hex).is_ok());
+    // --- is_valid_sha256_hex (2 tests) ---
+    #[test]
+    fn is_valid_sha256_hex_accepts_valid() {
+        assert!(is_valid_sha256_hex(&"a".repeat(64)));
+        assert!(is_valid_sha256_hex(&"F0".repeat(32)));
+    }
 
-        // Tampered digest must fail
+    #[test]
+    fn is_valid_sha256_hex_rejects_bad() {
+        assert!(!is_valid_sha256_hex("abc"));
+        assert!(!is_valid_sha256_hex(&format!("{}z", "a".repeat(63))));
+    }
+
+    // --- decode_hex (2 tests) ---
+    #[test]
+    fn decode_hex_decodes_32_and_64_byte_arrays() {
+        assert_eq!(decode_hex::<32>(&"1a".repeat(32)), Some([0x1a; 32]));
+        assert_eq!(
+            decode_hex::<64>(&format!(" {} \n", "FF".repeat(64))),
+            Some([0xff; 64])
+        );
+    }
+
+    #[test]
+    fn decode_hex_rejects_wrong_length_or_non_hex() {
+        assert_eq!(decode_hex::<32>("deadbeef"), None);
+        assert_eq!(decode_hex::<32>(&format!("{}zz", "00".repeat(31))), None);
+    }
+
+    // --- verify_ota_signature (3 tests) ---
+    #[test]
+    fn ed25519_ota_signature_accepts_valid_signature() {
+        let (kp, pubkey) = mk_keypair();
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sig = sign_digest(&kp, digest);
+        assert!(verify_ota_signature(&pubkey, digest, &sig).is_ok());
+    }
+
+    #[test]
+    fn ed25519_ota_signature_rejects_tampered_digest_and_wrong_key() {
+        let (kp, pubkey) = mk_keypair();
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sig = sign_digest(&kp, digest);
         let bad_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
-        assert!(verify_ota_signature(&pubkey, bad_digest, &sig_hex).is_err());
+        assert!(verify_ota_signature(&pubkey, bad_digest, &sig).is_err());
 
-        // Wrong public key must fail
         let mut other_pub = pubkey;
         other_pub[0] ^= 0xff;
-        assert!(verify_ota_signature(&other_pub, digest_hex, &sig_hex).is_err());
+        assert!(verify_ota_signature(&other_pub, digest, &sig).is_err());
+    }
+
+    #[test]
+    fn ed25519_ota_signature_rejects_malformed_hex() {
+        let (_, pubkey) = mk_keypair();
+        assert!(verify_ota_signature(&pubkey, "not-hex", &"00".repeat(64)).is_err());
+        assert!(verify_ota_signature(&pubkey, &"00".repeat(32), "short").is_err());
+    }
+
+    // --- ota_sidecar_paths (2 tests) ---
+    #[test]
+    fn ota_sidecar_paths_derives_prev_and_pending() {
+        let (prev, pending) = ota_sidecar_paths(Path::new("/usr/local/bin/control-agent")).unwrap();
+        assert_eq!(prev, PathBuf::from("/usr/local/bin/control-agent.prev"));
+        assert_eq!(
+            pending,
+            PathBuf::from("/usr/local/bin/.control-agent.ota-pending")
+        );
+    }
+
+    #[test]
+    fn ota_sidecar_paths_returns_none_for_root_path() {
+        assert!(ota_sidecar_paths(Path::new("/")).is_none());
+    }
+
+    // --- check_pending_ota_at & rollback_at (3 tests) ---
+    #[test]
+    fn check_pending_ota_at_normal_when_no_marker() {
+        let dir = tmp_dir("normal");
+        let exe = dir.join("control-agent");
+        fs::write(&exe, b"good").unwrap();
+        assert_eq!(check_pending_ota_at(&exe), OtaBootState::Normal);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn pending_ota_rolls_back_after_failed_boots() {
-        let dir = std::env::temp_dir().join(format!("control-ota-rb-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tmp_dir("rb");
         let exe = dir.join("control-agent");
         let (prev, pending) = ota_sidecar_paths(&exe).unwrap();
 
@@ -758,5 +969,295 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), b"known-good-old-binary");
         assert!(!pending.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_at_errors_when_prev_missing_and_cleans_marker() {
+        let dir = tmp_dir("noprev");
+        let exe = dir.join("control-agent");
+        let (prev, pending) = ota_sidecar_paths(&exe).unwrap();
+        fs::write(&exe, b"current").unwrap();
+        fs::write(&pending, b"2\n").unwrap();
+
+        assert!(rollback_at(&exe, &prev, &pending).is_err());
+        assert!(!pending.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- should_confirm_ota (C7: 3 tests) ---
+    #[test]
+    fn should_confirm_ota_does_not_confirm_immediately_on_ack_c7() {
+        let min = Duration::from_secs(OTA_HEALTHY_SOAK_SECS);
+        // Right after Ack (0s soak, 0 cycles) MUST stay false
+        assert!(!should_confirm_ota(true, true, 0, Duration::ZERO, min));
+        assert!(!should_confirm_ota(
+            true,
+            true,
+            1,
+            Duration::from_secs(29),
+            min
+        ));
+        assert!(!should_confirm_ota(
+            true,
+            true,
+            0,
+            Duration::from_secs(60),
+            min
+        ));
+        assert!(!should_confirm_ota(
+            true,
+            false,
+            5,
+            Duration::from_secs(60),
+            min
+        ));
+    }
+
+    #[test]
+    fn should_confirm_ota_confirms_only_after_ack_cycle_and_soak_c7() {
+        let min = Duration::from_secs(OTA_HEALTHY_SOAK_SECS);
+        assert!(should_confirm_ota(
+            true,
+            true,
+            1,
+            Duration::from_secs(30),
+            min
+        ));
+        assert!(!should_confirm_ota(
+            false,
+            true,
+            5,
+            Duration::from_secs(60),
+            min
+        ));
+    }
+
+    // --- should_rollback_ota (C7: 2 tests) ---
+    #[test]
+    fn should_rollback_ota_triggers_at_deadline_when_pending() {
+        let dl = Duration::from_secs(OTA_ROLLBACK_DEADLINE_SECS);
+        assert!(should_rollback_ota(true, dl, dl));
+        assert!(should_rollback_ota(true, dl + Duration::from_secs(5), dl));
+    }
+
+    #[test]
+    fn should_rollback_ota_stays_false_before_deadline_or_when_not_pending() {
+        let dl = Duration::from_secs(OTA_ROLLBACK_DEADLINE_SECS);
+        assert!(!should_rollback_ota(true, Duration::from_secs(10), dl));
+        assert!(!should_rollback_ota(
+            false,
+            dl + Duration::from_secs(50),
+            dl
+        ));
+    }
+
+    // --- stage_backup_and_mark_pending (C7: 2 tests) ---
+    #[test]
+    fn stage_backup_and_mark_pending_creates_prev_and_marker_c7() {
+        let dir = tmp_dir("stage-ok");
+        let exe = dir.join("control-agent");
+        fs::write(&exe, b"known-good-v1").unwrap();
+
+        stage_backup_and_mark_pending(&exe).unwrap();
+        let (prev, pending) = ota_sidecar_paths(&exe).unwrap();
+        assert_eq!(fs::read(&prev).unwrap(), b"known-good-v1");
+        assert_eq!(fs::read_to_string(&pending).unwrap(), "0\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_backup_and_mark_pending_fails_closed_when_backup_fails_c7() {
+        let dir = tmp_dir("stage-fail");
+        let missing_exe = dir.join("does-not-exist");
+        assert!(stage_backup_and_mark_pending(&missing_exe).is_err());
+
+        // Also fail if `.prev` target is a directory so atomic rename fails
+        let exe = dir.join("control-agent");
+        fs::write(&exe, b"good").unwrap();
+        let (prev, _) = ota_sidecar_paths(&exe).unwrap();
+        fs::create_dir(&prev).unwrap();
+        assert!(stage_backup_and_mark_pending(&exe).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- check_pending_ota_on_startup, confirm_ota_healthy, rollback_to_previous (2+ tests each) ---
+    #[test]
+    fn startup_helpers_handle_normal_test_binary_safely() {
+        assert_eq!(check_pending_ota_on_startup(), OtaBootState::Normal);
+        assert_eq!(check_pending_ota_on_startup(), OtaBootState::Normal);
+        confirm_ota_healthy();
+        confirm_ota_healthy();
+        assert!(rollback_to_previous().is_err());
+        assert!(rollback_to_previous().is_err());
+    }
+
+    // --- constant_time_eq_ascii_ignore_case (2 tests) ---
+    #[test]
+    fn constant_time_hex_comparison_matches_case_insensitively() {
+        let a = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let b = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert!(constant_time_eq_ascii_ignore_case(a, b));
+    }
+
+    #[test]
+    fn constant_time_hex_comparison_rejects_mismatch_and_len() {
+        let a = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let c = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
+        assert!(!constant_time_eq_ascii_ignore_case(a, c));
+        assert!(!constant_time_eq_ascii_ignore_case(a, "ba78"));
+    }
+
+    // --- current_exe_sha256 (2 tests) ---
+    #[test]
+    fn current_exe_sha256_returns_valid_64_hex() {
+        let sha = current_exe_sha256().unwrap();
+        assert!(is_valid_sha256_hex(&sha));
+    }
+
+    #[test]
+    fn current_exe_sha256_is_deterministic() {
+        assert_eq!(current_exe_sha256(), current_exe_sha256());
+    }
+
+    // --- perform_self_update (4 tests) ---
+    #[test]
+    fn perform_self_update_refuses_missing_key_sig_bad_path_and_remote_http() {
+        let (kp, pubkey) = mk_keypair();
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sig = sign_digest(&kp, digest);
+
+        // Missing pubkey (C6)
+        assert!(
+            perform_self_update(
+                "https://ex.com",
+                "/api/v1/agent/binary/x86_64",
+                digest,
+                Some(&sig),
+                None,
+                None
+            )
+            .is_err()
+        );
+        // Missing signature
+        assert!(
+            perform_self_update(
+                "https://ex.com",
+                "/api/v1/agent/binary/x86_64",
+                digest,
+                None,
+                Some(&pubkey),
+                None
+            )
+            .is_err()
+        );
+        // Bad path
+        assert!(
+            perform_self_update(
+                "https://ex.com",
+                "/etc/passwd",
+                digest,
+                Some(&sig),
+                Some(&pubkey),
+                None
+            )
+            .is_err()
+        );
+        // Remote plaintext HTTP (C10)
+        let err = perform_self_update(
+            "http://192.168.1.50:8080",
+            "/api/v1/agent/binary/x86_64",
+            digest,
+            Some(&sig),
+            Some(&pubkey),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("plaintext HTTP"));
+    }
+
+    #[test]
+    fn perform_self_update_rejects_non_elf_and_404_from_loopback_server() {
+        let (kp, pubkey) = mk_keypair();
+        let body = b"not-an-elf-binary";
+        let mut h = Sha256::new();
+        h.update(body);
+        let digest = h.finalize_hex();
+        let sig = sign_digest(&kp, &digest);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_clone = body.to_vec();
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body_clone.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(&body_clone);
+        });
+        let err = perform_self_update(
+            &format!("http://{addr}"),
+            "/api/v1/agent/binary/x86_64",
+            &digest,
+            Some(&sig),
+            Some(&pubkey),
+            None,
+        )
+        .unwrap_err();
+        t.join().unwrap();
+        assert!(err.contains("ELF"));
+    }
+
+    // --- stream_chunked_body (3 tests) ---
+    #[test]
+    fn stream_chunked_body_decodes_split_chunks() {
+        let mut cursor = Cursor::new(b" world\r\n0\r\n\r\n".to_vec());
+        let mut out = Vec::new();
+        stream_chunked_body(
+            b"5\r\nhello\r\n6\r\n",
+            &mut cursor,
+            Instant::now() + Duration::from_secs(5),
+            &mut |piece| {
+                out.extend_from_slice(piece);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, b"hello world");
+    }
+
+    #[test]
+    fn stream_chunked_body_rejects_malformed_and_eof() {
+        let mut cursor = Cursor::new(Vec::<u8>::new());
+        assert!(
+            stream_chunked_body(
+                b"zz\r\nhello\r\n",
+                &mut cursor,
+                Instant::now() + Duration::from_secs(5),
+                &mut |_| Ok(())
+            )
+            .is_err()
+        );
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        assert!(
+            stream_chunked_body(
+                b"5\r\nhi",
+                &mut empty,
+                Instant::now() + Duration::from_secs(5),
+                &mut |_| Ok(())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stream_chunked_body_enforces_deadline_c8() {
+        let mut cursor = Cursor::new(b"hello\r\n0\r\n\r\n".to_vec());
+        let expired = Instant::now() - Duration::from_secs(1);
+        let err = stream_chunked_body(b"5\r\n", &mut cursor, expired, &mut |_| Ok(())).unwrap_err();
+        assert!(err.contains("timed out"));
     }
 }

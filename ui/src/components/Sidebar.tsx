@@ -15,7 +15,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { DeviceRecord, HealthInfo } from "../types";
-import { formatRelativeTime, formatRss } from "../utils";
+import { formatRelativeTime, formatRss, isDeviceEffectivelyOnline } from "../utils";
 import { DeviceIcon } from "./DeviceIcon";
 
 type FilterTab = "all" | "online" | "offline";
@@ -60,15 +60,16 @@ export const Sidebar = memo(function Sidebar({
   const [filter, setFilter] = useState<FilterTab>("all");
 
   const onlineCount = useMemo(
-    () => devices.filter((d) => d.online).length,
-    [devices]
+    () => devices.filter((d) => isDeviceEffectivelyOnline(d, connected)).length,
+    [devices, connected]
   );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return devices.filter((d) => {
-      if (filter === "online" && !d.online) return false;
-      if (filter === "offline" && d.online) return false;
+      const online = isDeviceEffectivelyOnline(d, connected);
+      if (filter === "online" && !online) return false;
+      if (filter === "offline" && online) return false;
       if (!q) return true;
       return (
         d.name.toLowerCase().includes(q) ||
@@ -78,7 +79,7 @@ export const Sidebar = memo(function Sidebar({
         d.os.toLowerCase().includes(q)
       );
     });
-  }, [devices, filter, query]);
+  }, [devices, filter, query, connected]);
 
   return (
     <div className="fixed top-4 left-4 bottom-4 z-30 flex items-start pointer-events-none">
@@ -134,7 +135,7 @@ export const Sidebar = memo(function Sidebar({
                     <span>
                       {connected
                         ? `${onlineCount} of ${devices.length} online`
-                        : "Reconnecting..."}
+                        : "Reconnecting (stale)..."}
                     </span>
                   </div>
                 </div>
@@ -286,7 +287,7 @@ export const Sidebar = memo(function Sidebar({
 
                       <div
                         className={`relative z-10 w-9 h-9 rounded-[10px] flex items-center justify-center shrink-0 border transition-colors ${
-                          device.online
+                          isDeviceEffectivelyOnline(device, connected)
                             ? "bg-white/95 dark:bg-[#2C2C2E] border-black/[0.07] dark:border-white/[0.1] text-[#1C1C1E] dark:text-[#F5F5F7] shadow-[0_1px_2px_rgba(0,0,0,0.05)]"
                             : "bg-black/[0.03] dark:bg-white/[0.04] border-black/[0.05] dark:border-white/[0.06] text-[#8E8E93]"
                         }`}
@@ -294,9 +295,11 @@ export const Sidebar = memo(function Sidebar({
                         <DeviceIcon kind={device.kind} className="w-4 h-4" />
                         <span
                           className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#1C1C1E] ${
-                            device.online
-                              ? "bg-[#34C759]"
-                              : "bg-[#C7C7CC] dark:bg-[#636366]"
+                            !connected
+                              ? "bg-[#FF9F0A]"
+                              : device.online
+                                ? "bg-[#34C759]"
+                                : "bg-[#C7C7CC] dark:bg-[#636366]"
                           }`}
                         />
                       </div>
@@ -338,11 +341,13 @@ export const Sidebar = memo(function Sidebar({
                             </span>
                           </span>
                           <span className="shrink-0 text-[10.5px]">
-                            {device.online
-                              ? device.footprint?.cpu_percent !== undefined
-                                ? `${Math.round(device.footprint.cpu_percent)}% CPU`
-                                : "Live"
-                              : formatRelativeTime(device.last_seen, nowMs)}
+                            {!connected
+                              ? "Stale"
+                              : device.online
+                                ? device.footprint?.cpu_percent !== undefined
+                                  ? `${Math.round(device.footprint.cpu_percent)}% CPU`
+                                  : "Live"
+                                : formatRelativeTime(device.last_seen, nowMs)}
                           </span>
                         </div>
                       </div>
