@@ -70,6 +70,18 @@ CREATE TABLE IF NOT EXISTS revoked_certs (
 );
 "#;
 
+/// Choose a time-bucket width (seconds) for history queries so 24h/3d/7d windows return
+/// full-range history without truncating older data or transferring 10k+ raw rows.
+/// Returns `0` for <=6h (raw 10s-60s samples, <=2160 rows).
+pub fn history_bucket_secs(hours: u64) -> u64 {
+    match hours {
+        0..=6 => 0,
+        7..=24 => 60,
+        25..=72 => 180,
+        _ => 300,
+    }
+}
+
 /// Reconnectable PostgreSQL client backed by pure-Rust `tokio-postgres` + `rustls` mTLS.
 pub struct Db {
     cfg: DbConfig,
@@ -244,25 +256,56 @@ impl Db {
         &self,
         device_id: &str,
         since_ts: u64,
+        bucket_secs: u64,
         limit: i64,
     ) -> Result<Vec<TelemetrySample>, String> {
         let client = self.get_client().await?;
-        let since = since_ts as i64;
-        let rows = client
-            .query(
-                "SELECT ts, cpu_percent, temp_celsius, mem_used_mib, mem_total_mib, battery_percent, rss_kib, lat, lng
-                 FROM (
-                   SELECT ts, cpu_percent, temp_celsius, mem_used_mib, mem_total_mib, battery_percent, rss_kib, lat, lng
-                   FROM telemetry_samples
-                   WHERE device_id = $1 AND ts >= $2
-                   ORDER BY ts DESC
-                   LIMIT $3
-                 ) sub
-                 ORDER BY ts ASC",
-                &[&device_id, &since, &limit],
-            )
-            .await
-            .map_err(|e| format!("query history: {e}"))?;
+        let since = since_ts.min(i64::MAX as u64) as i64;
+        let limit = limit.max(0);
+        let rows = if bucket_secs > 0 {
+            let bucket = bucket_secs.min(i64::MAX as u64) as i64;
+            client
+                .query(
+                    "SELECT ts, cpu_percent, temp_celsius, mem_used_mib, mem_total_mib, battery_percent, rss_kib, lat, lng
+                     FROM (
+                       SELECT
+                         MAX(ts) AS ts,
+                         AVG(cpu_percent)::real AS cpu_percent,
+                         AVG(temp_celsius)::real AS temp_celsius,
+                         ROUND(AVG(mem_used_mib))::bigint AS mem_used_mib,
+                         MAX(mem_total_mib) AS mem_total_mib,
+                         ROUND(AVG(battery_percent))::smallint AS battery_percent,
+                         ROUND(AVG(rss_kib))::bigint AS rss_kib,
+                         (ARRAY_AGG(lat ORDER BY ts DESC, id DESC) FILTER (WHERE lat IS NOT NULL AND lng IS NOT NULL))[1] AS lat,
+                         (ARRAY_AGG(lng ORDER BY ts DESC, id DESC) FILTER (WHERE lat IS NOT NULL AND lng IS NOT NULL))[1] AS lng
+                       FROM telemetry_samples
+                       WHERE device_id = $1 AND ts >= $2
+                       GROUP BY (ts / $3)
+                       ORDER BY MAX(ts) DESC
+                       LIMIT $4
+                     ) sub
+                     ORDER BY ts ASC",
+                    &[&device_id, &since, &bucket, &limit],
+                )
+                .await
+                .map_err(|e| format!("query bucketed history: {e}"))?
+        } else {
+            client
+                .query(
+                    "SELECT ts, cpu_percent, temp_celsius, mem_used_mib, mem_total_mib, battery_percent, rss_kib, lat, lng
+                     FROM (
+                       SELECT ts, cpu_percent, temp_celsius, mem_used_mib, mem_total_mib, battery_percent, rss_kib, lat, lng
+                       FROM telemetry_samples
+                       WHERE device_id = $1 AND ts >= $2
+                       ORDER BY ts DESC
+                       LIMIT $3
+                     ) sub
+                     ORDER BY ts ASC",
+                    &[&device_id, &since, &limit],
+                )
+                .await
+                .map_err(|e| format!("query history: {e}"))?
+        };
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -624,6 +667,33 @@ mod tests {
         }
     }
 
+    // --- history_bucket_secs (2 tests) ---
+    #[test]
+    fn history_bucket_secs_uses_raw_up_to_6h_and_buckets_longer_windows() {
+        assert_eq!(history_bucket_secs(0), 0);
+        assert_eq!(history_bucket_secs(1), 0);
+        assert_eq!(history_bucket_secs(6), 0);
+        assert_eq!(history_bucket_secs(7), 60);
+        assert_eq!(history_bucket_secs(24), 60);
+        assert_eq!(history_bucket_secs(25), 180);
+        assert_eq!(history_bucket_secs(48), 180);
+        assert_eq!(history_bucket_secs(72), 180);
+        assert_eq!(history_bucket_secs(73), 300);
+        assert_eq!(history_bucket_secs(168), 300);
+    }
+
+    #[test]
+    fn history_bucket_secs_keeps_all_windows_under_2400_rows() {
+        for hours in [24u64, 72, 168] {
+            let b = history_bucket_secs(hours);
+            assert!(b > 0, "expected bucketing for {hours}h");
+            assert!(
+                (hours * 3600) / b <= 2400,
+                "bucket {b}s exceeds 2400 rows for {hours}h"
+            );
+        }
+    }
+
     // --- build_pg_config (2 tests) ---
     #[test]
     fn build_pg_config_from_fields_and_url() {
@@ -835,8 +905,13 @@ mod tests {
         assert!(db.get_client().await.is_err());
         assert!(db.load_devices().await.is_err());
         assert!(db.load_devices().await.is_err());
-        assert!(db.query_history("dev-1", 0, 10).await.is_err());
-        assert!(db.query_history("dev-2", 100, 50).await.is_err());
+        assert!(db.query_history("dev-1", 0, 0, 10).await.is_err());
+        assert!(db.query_history("dev-2", 100, 60, 50).await.is_err());
+        assert!(
+            db.query_history("dev-3", u64::MAX, u64::MAX, -5)
+                .await
+                .is_err()
+        );
         assert!(db.prune_old_samples(100).await.is_err());
         assert!(db.prune_old_samples(0).await.is_err());
 

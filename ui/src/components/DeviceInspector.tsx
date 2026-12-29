@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
@@ -13,6 +13,7 @@ import {
   Globe,
   HardDrive,
   MapPin,
+  Maximize2,
   MemoryStick,
   MoonStar,
   Network,
@@ -21,6 +22,7 @@ import {
   Power,
   PowerOff,
   RotateCw,
+  Route,
   Shield,
   ShieldCheck,
   ShieldOff,
@@ -30,24 +32,32 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { fetchDeviceHistory } from "../api";
 import type {
   DeviceKind,
   DeviceRecord,
+  HistoryRangeHours,
   PowerAction,
   TelemetrySample,
+  TrailPoint,
 } from "../types";
 import {
   DEVICE_KINDS,
+  HISTORY_RANGES,
   effectiveLocation,
+  formatDistance,
   formatRelativeTime,
   formatRss,
   formatUptime,
+  historyRangeLabel,
   isDeviceEffectivelyOnline,
   locationSourceLabel,
   shouldClearPendingPowerConfirm,
+  trailDistanceMeters,
 } from "../utils";
 import { DeviceIcon } from "./DeviceIcon";
+
+const EMPTY_HISTORY: TelemetrySample[] = [];
+const EMPTY_TRAIL: TrailPoint[] = [];
 
 const APPLE_SPRING = {
   type: "spring" as const,
@@ -62,6 +72,14 @@ interface DeviceInspectorProps {
   serverConnected: boolean;
   nowMs: number;
   pinning: boolean;
+  history?: TelemetrySample[];
+  historyHours?: HistoryRangeHours;
+  historyLoading?: boolean;
+  trailPoints?: TrailPoint[];
+  showTrail?: boolean;
+  onChangeHistoryHours?: (hours: HistoryRangeHours) => void;
+  onToggleTrail?: () => void;
+  onFitTrail?: () => void;
   onClose: () => void;
   onRename: (id: string, name: string) => Promise<void>;
   onChangeKind: (id: string, kind: DeviceKind) => Promise<void>;
@@ -84,6 +102,14 @@ export const DeviceInspector = memo(function DeviceInspector({
   serverConnected,
   nowMs,
   pinning,
+  history = EMPTY_HISTORY,
+  historyHours = 24,
+  historyLoading = false,
+  trailPoints = EMPTY_TRAIL,
+  showTrail = false,
+  onChangeHistoryHours,
+  onToggleTrail,
+  onFitTrail,
   onClose,
   onRename,
   onChangeKind,
@@ -107,7 +133,6 @@ export const DeviceInspector = memo(function DeviceInspector({
   >(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [history, setHistory] = useState<TelemetrySample[]>([]);
   const prevOnlineRef = useRef<boolean>(device?.online ?? false);
 
   useEffect(() => {
@@ -115,21 +140,9 @@ export const DeviceInspector = memo(function DeviceInspector({
     setIconMenuOpen(false);
     setPendingConfirm(null);
     setBusyAction(null);
-    setHistory([]);
     prevOnlineRef.current = device?.online ?? false;
     if (device) {
       setDraftName(device.name);
-      let active = true;
-      fetchDeviceHistory(device.id, 24)
-        .then((samples) => {
-          if (active) setHistory(samples);
-        })
-        .catch(() => {
-          if (active) setHistory([]);
-        });
-      return () => {
-        active = false;
-      };
     }
   }, [device?.id]);
 
@@ -155,6 +168,46 @@ export const DeviceInspector = memo(function DeviceInspector({
     const t = setTimeout(() => setPendingConfirm(null), 15_000);
     return () => clearTimeout(t);
   }, [pendingConfirm]);
+
+  const fallbackMemTotal = device?.footprint?.mem_total_mib;
+  const cpuSeries = useMemo(
+    () =>
+      history
+        .map((s) => s.cpu_percent)
+        .filter((v): v is number => v !== undefined),
+    [history]
+  );
+  const tempSeries = useMemo(
+    () =>
+      history
+        .map((s) => s.temp_celsius)
+        .filter((v): v is number => v !== undefined),
+    [history]
+  );
+  const ramSeries = useMemo(
+    () =>
+      history
+        .map((s) => {
+          const total = s.mem_total_mib ?? fallbackMemTotal;
+          if (s.mem_used_mib === undefined || !total || total <= 0) {
+            return undefined;
+          }
+          return Math.max(0, Math.min(100, (s.mem_used_mib / total) * 100));
+        })
+        .filter((v): v is number => v !== undefined),
+    [history, fallbackMemTotal]
+  );
+  const batterySeries = useMemo(
+    () =>
+      history
+        .map((s) => s.battery_percent)
+        .filter((v): v is number => v !== undefined),
+    [history]
+  );
+  const trailDistance = useMemo(
+    () => (trailPoints.length >= 2 ? trailDistanceMeters(trailPoints) : 0),
+    [trailPoints]
+  );
 
   if (!device) return null;
 
@@ -246,12 +299,20 @@ export const DeviceInspector = memo(function DeviceInspector({
     }
   }
 
-  const cpuSeries = history
-    .map((s) => s.cpu_percent)
-    .filter((v): v is number => v !== undefined);
-  const tempSeries = history
-    .map((s) => s.temp_celsius)
-    .filter((v): v is number => v !== undefined);
+  const rangeLabel = historyRangeLabel(historyHours);
+  const hasAnySparkline =
+    cpuSeries.length >= 2 ||
+    tempSeries.length >= 2 ||
+    ramSeries.length >= 2 ||
+    batterySeries.length >= 2;
+  const hasResourceMetrics = Boolean(
+    device.footprint &&
+      (device.footprint.cpu_percent !== undefined ||
+        device.footprint.mem_total_mib !== undefined ||
+        device.footprint.disk_total_gib !== undefined ||
+        device.footprint.temp_celsius !== undefined)
+  );
+  const hasTrail = trailPoints.length >= 2;
   const certDaysLeft =
     device.cert_not_after !== undefined
       ? Math.floor((device.cert_not_after * 1000 - nowMs) / 86_400_000)
@@ -597,101 +658,156 @@ export const DeviceInspector = memo(function DeviceInspector({
             </section>
           )}
 
-          {/* Resources Card (CPU, Temp, RAM, Root Disk) */}
-          {device.footprint &&
-            (device.footprint.cpu_percent !== undefined ||
-              device.footprint.mem_total_mib !== undefined ||
-              device.footprint.disk_total_gib !== undefined) && (
-              <section className="p-3 rounded-[12px] apple-surface space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#8E8E93]">
-                    Resources
-                  </span>
-                  {device.footprint.temp_celsius !== undefined && (
-                    <span
-                      className={`flex items-center gap-1 text-[11px] font-mono ${
-                        device.footprint.temp_celsius >= 80
-                          ? "text-[#FF3B30]"
-                          : device.footprint.temp_celsius >= 65
-                            ? "text-[#FF9F0A]"
-                            : "text-[#8E8E93]"
+          {/* Resources & Telemetry History Card */}
+          <section className="p-3 rounded-[12px] apple-surface space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#8E8E93]">
+                {hasResourceMetrics ? "Resources" : "History"}
+              </span>
+              {device.footprint?.temp_celsius !== undefined && (
+                <span
+                  className={`flex items-center gap-1 text-[11px] font-mono ${
+                    device.footprint.temp_celsius >= 80
+                      ? "text-[#FF3B30]"
+                      : device.footprint.temp_celsius >= 65
+                        ? "text-[#FF9F0A]"
+                        : "text-[#8E8E93]"
+                  }`}
+                >
+                  <Thermometer className="w-3 h-3" />
+                  {device.footprint.temp_celsius.toFixed(0)}°C
+                </span>
+              )}
+            </div>
+
+            {device.footprint?.cpu_percent !== undefined && (
+              <ResourceBar
+                icon={<Cpu className="w-3 h-3" />}
+                label="CPU"
+                percent={device.footprint.cpu_percent}
+                value={`${device.footprint.cpu_percent.toFixed(0)}%${
+                  device.footprint.load_avg_1m !== undefined
+                    ? ` · ${device.footprint.load_avg_1m.toFixed(2)}`
+                    : ""
+                }`}
+              />
+            )}
+
+            {device.footprint?.mem_used_mib !== undefined &&
+              device.footprint.mem_total_mib !== undefined &&
+              device.footprint.mem_total_mib > 0 && (
+                <ResourceBar
+                  icon={<MemoryStick className="w-3 h-3" />}
+                  label="RAM"
+                  percent={
+                    (device.footprint.mem_used_mib /
+                      device.footprint.mem_total_mib) *
+                    100
+                  }
+                  value={`${(device.footprint.mem_used_mib / 1024).toFixed(1)} / ${(
+                    device.footprint.mem_total_mib / 1024
+                  ).toFixed(1)} GB`}
+                />
+              )}
+
+            {device.footprint?.disk_used_gib !== undefined &&
+              device.footprint.disk_total_gib !== undefined &&
+              device.footprint.disk_total_gib > 0 && (
+                <ResourceBar
+                  icon={<HardDrive className="w-3 h-3" />}
+                  label="Disk /"
+                  percent={
+                    (device.footprint.disk_used_gib /
+                      device.footprint.disk_total_gib) *
+                    100
+                  }
+                  value={`${device.footprint.disk_used_gib.toFixed(0)} / ${device.footprint.disk_total_gib.toFixed(0)} GB`}
+                />
+              )}
+
+            <div
+              className={
+                hasResourceMetrics
+                  ? "pt-2 border-t border-black/[0.05] dark:border-white/[0.06] space-y-2.5"
+                  : "space-y-2.5"
+              }
+            >
+              {/* Apple-style segmented history range picker */}
+              <div
+                role="group"
+                aria-label="History time range"
+                className="grid grid-cols-5 p-0.5 rounded-[9px] bg-black/[0.06] dark:bg-white/[0.07] border border-black/[0.04] dark:border-white/[0.06]"
+              >
+                {HISTORY_RANGES.map((range) => {
+                  const active = range.hours === historyHours;
+                  return (
+                    <button
+                      key={range.hours}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onChangeHistoryHours?.(range.hours)}
+                      className={`py-1 rounded-[7px] text-[10.5px] font-mono font-medium transition-all cursor-pointer ${
+                        active
+                          ? "bg-white dark:bg-[#3A3A3C] text-[#1C1C1E] dark:text-[#F5F5F7] shadow-[0_1px_3px_rgba(0,0,0,0.12),0_0.5px_1px_rgba(0,0,0,0.06)]"
+                          : "text-[#636366] dark:text-[#AEAEB2] hover:text-[#1C1C1E] dark:hover:text-[#F5F5F7]"
                       }`}
                     >
-                      <Thermometer className="w-3 h-3" />
-                      {device.footprint.temp_celsius.toFixed(0)}°C
-                    </span>
+                      {range.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {hasAnySparkline ? (
+                <div className="grid grid-cols-2 gap-2.5">
+                  {cpuSeries.length >= 2 && (
+                    <Sparkline
+                      label={`CPU ${rangeLabel}`}
+                      values={cpuSeries}
+                      minVal={0}
+                      maxVal={100}
+                      unit="%"
+                      stroke="#34C759"
+                    />
+                  )}
+                  {tempSeries.length >= 2 && (
+                    <Sparkline
+                      label={`Temp ${rangeLabel}`}
+                      values={tempSeries}
+                      unit="°C"
+                      stroke="#FF9F0A"
+                    />
+                  )}
+                  {ramSeries.length >= 2 && (
+                    <Sparkline
+                      label={`RAM ${rangeLabel}`}
+                      values={ramSeries}
+                      minVal={0}
+                      maxVal={100}
+                      unit="%"
+                      stroke="#0A84FF"
+                    />
+                  )}
+                  {batterySeries.length >= 2 && (
+                    <Sparkline
+                      label={`Battery ${rangeLabel}`}
+                      values={batterySeries}
+                      minVal={0}
+                      maxVal={100}
+                      unit="%"
+                      stroke="#5E5CE6"
+                    />
                   )}
                 </div>
-
-                {device.footprint.cpu_percent !== undefined && (
-                  <ResourceBar
-                    icon={<Cpu className="w-3 h-3" />}
-                    label="CPU"
-                    percent={device.footprint.cpu_percent}
-                    value={`${device.footprint.cpu_percent.toFixed(0)}%${
-                      device.footprint.load_avg_1m !== undefined
-                        ? ` · ${device.footprint.load_avg_1m.toFixed(2)}`
-                        : ""
-                    }`}
-                  />
-                )}
-
-                {device.footprint.mem_used_mib !== undefined &&
-                  device.footprint.mem_total_mib !== undefined &&
-                  device.footprint.mem_total_mib > 0 && (
-                    <ResourceBar
-                      icon={<MemoryStick className="w-3 h-3" />}
-                      label="RAM"
-                      percent={
-                        (device.footprint.mem_used_mib /
-                          device.footprint.mem_total_mib) *
-                        100
-                      }
-                      value={`${(device.footprint.mem_used_mib / 1024).toFixed(1)} / ${(
-                        device.footprint.mem_total_mib / 1024
-                      ).toFixed(1)} GB`}
-                    />
-                  )}
-
-                {device.footprint.disk_used_gib !== undefined &&
-                  device.footprint.disk_total_gib !== undefined &&
-                  device.footprint.disk_total_gib > 0 && (
-                    <ResourceBar
-                      icon={<HardDrive className="w-3 h-3" />}
-                      label="Disk /"
-                      percent={
-                        (device.footprint.disk_used_gib /
-                          device.footprint.disk_total_gib) *
-                        100
-                      }
-                      value={`${device.footprint.disk_used_gib.toFixed(0)} / ${device.footprint.disk_total_gib.toFixed(0)} GB`}
-                    />
-                  )}
-
-                {(cpuSeries.length >= 2 || tempSeries.length >= 2) && (
-                  <div className="pt-1.5 border-t border-black/[0.05] dark:border-white/[0.06] grid grid-cols-2 gap-2.5">
-                    {cpuSeries.length >= 2 && (
-                      <Sparkline
-                        label="CPU 24h"
-                        values={cpuSeries}
-                        minVal={0}
-                        maxVal={100}
-                        unit="%"
-                        stroke="#34C759"
-                      />
-                    )}
-                    {tempSeries.length >= 2 && (
-                      <Sparkline
-                        label="Temp 24h"
-                        values={tempSeries}
-                        unit="°C"
-                        stroke="#FF9F0A"
-                      />
-                    )}
-                  </div>
-                )}
-              </section>
-            )}
+              ) : (
+                <div className="py-1.5 text-center text-[11px] text-[#8E8E93]">
+                  {historyLoading
+                    ? `Loading ${rangeLabel} history...`
+                    : `No ${rangeLabel} telemetry samples yet`}
+                </div>
+              )}
+            </div>
+          </section>
 
           {/* Properties Group (Apple Settings grouped card) */}
           <section className="space-y-1.5">
@@ -962,31 +1078,88 @@ export const DeviceInspector = memo(function DeviceInspector({
             )}
 
             {/* Outer card 12px - 12px p-3 -> inner buttons 8px concentric! */}
-            <div className="flex items-center gap-1.5 pt-0.5">
-              <motion.button
-                whileTap={{ scale: 0.97 }}
-                onClick={() => onStartPin(device)}
-                className={`flex-1 py-1.5 px-2.5 rounded-[8px] text-[11.5px] font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
-                  pinning
-                    ? "bg-[#1C1C1E] text-white border-[#1C1C1E] dark:bg-[#F5F5F7] dark:text-[#1C1C1E]"
-                    : "bg-white/90 dark:bg-white/[0.09] text-[#1C1C1E] dark:text-[#F5F5F7] border-black/[0.07] dark:border-white/[0.1] hover:bg-white dark:hover:bg-white/[0.14]"
-                }`}
-              >
-                <Pin className="w-3.5 h-3.5" />
-                <span>{pinning ? "Click map to drop pin..." : "Pin on map"}</span>
-              </motion.button>
-
-              {device.pinned_location && (
+            <div className="space-y-1.5 pt-0.5">
+              <div className="flex items-center gap-1.5">
                 <motion.button
-                  whileTap={{ scale: 0.96 }}
-                  onClick={() => onClearPin(device.id)}
-                  title="Revert to automatic device location"
-                  className="py-1.5 px-2.5 rounded-[8px] text-[11.5px] font-medium flex items-center gap-1 bg-white/90 dark:bg-white/[0.09] text-[#636366] dark:text-[#AEAEB2] border border-black/[0.07] dark:border-white/[0.1] hover:text-[#1C1C1E] dark:hover:text-white transition-colors cursor-pointer"
+                  whileTap={{ scale: 0.97 }}
+                  onClick={() => onStartPin(device)}
+                  className={`flex-1 py-1.5 px-2.5 rounded-[8px] text-[11.5px] font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+                    pinning
+                      ? "bg-[#1C1C1E] text-white border-[#1C1C1E] dark:bg-[#F5F5F7] dark:text-[#1C1C1E]"
+                      : "bg-white/90 dark:bg-white/[0.09] text-[#1C1C1E] dark:text-[#F5F5F7] border-black/[0.07] dark:border-white/[0.1] hover:bg-white dark:hover:bg-white/[0.14]"
+                  }`}
                 >
-                  <PinOff className="w-3.5 h-3.5" />
-                  <span>Auto</span>
+                  <Pin className="w-3.5 h-3.5" />
+                  <span>{pinning ? "Click map to drop pin..." : "Pin on map"}</span>
                 </motion.button>
-              )}
+
+                {device.pinned_location && (
+                  <motion.button
+                    whileTap={{ scale: 0.96 }}
+                    onClick={() => onClearPin(device.id)}
+                    title="Revert to automatic device location"
+                    className="py-1.5 px-2.5 rounded-[8px] text-[11.5px] font-medium flex items-center gap-1 bg-white/90 dark:bg-white/[0.09] text-[#636366] dark:text-[#AEAEB2] border border-black/[0.07] dark:border-white/[0.1] hover:text-[#1C1C1E] dark:hover:text-white transition-colors cursor-pointer"
+                  >
+                    <PinOff className="w-3.5 h-3.5" />
+                    <span>Auto</span>
+                  </motion.button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {hasTrail ? (
+                  <>
+                    <motion.button
+                      whileTap={{ scale: 0.97 }}
+                      type="button"
+                      aria-pressed={showTrail}
+                      onClick={() => onToggleTrail?.()}
+                      title={
+                        showTrail
+                          ? `Hide ${rangeLabel} location trail (${trailPoints.length} stops)`
+                          : `Show ${rangeLabel} location trail (${trailPoints.length} stops)`
+                      }
+                      className={`flex-1 py-1.5 px-2.5 rounded-[8px] text-[11.5px] font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+                        showTrail
+                          ? "bg-[#1C1C1E] text-white border-[#1C1C1E] dark:bg-[#F5F5F7] dark:text-[#1C1C1E]"
+                          : "bg-white/90 dark:bg-white/[0.09] text-[#1C1C1E] dark:text-[#F5F5F7] border-black/[0.07] dark:border-white/[0.1] hover:bg-white dark:hover:bg-white/[0.14]"
+                      }`}
+                    >
+                      <Route className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        Trail · {formatDistance(trailDistance)}
+                      </span>
+                    </motion.button>
+
+                    {showTrail && (
+                      <motion.button
+                        whileTap={{ scale: 0.96 }}
+                        type="button"
+                        onClick={() => onFitTrail?.()}
+                        title="Fit entire trail on map"
+                        aria-label="Fit entire trail on map"
+                        className="py-1.5 px-2.5 rounded-[8px] text-[11.5px] font-medium flex items-center gap-1 bg-white/90 dark:bg-white/[0.09] text-[#636366] dark:text-[#AEAEB2] border border-black/[0.07] dark:border-white/[0.1] hover:text-[#1C1C1E] dark:hover:text-white transition-colors cursor-pointer shrink-0"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5" />
+                        <span>Fit</span>
+                      </motion.button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    className="flex-1 py-1.5 px-2.5 rounded-[8px] text-[11.5px] font-medium flex items-center justify-center gap-1.5 border border-black/[0.05] dark:border-white/[0.07] bg-black/[0.025] dark:bg-white/[0.03] text-[#8E8E93] cursor-default"
+                  >
+                    <Route className="w-3.5 h-3.5 shrink-0 opacity-60" />
+                    <span>
+                      {historyLoading
+                        ? "Loading trail..."
+                        : `Stationary (${rangeLabel})`}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
           </section>
         </div>
@@ -1042,8 +1215,16 @@ function Sparkline({
   unit: string;
   stroke: string;
 }) {
-  const lo = minVal ?? Math.min(...values);
-  const hi = Math.max(maxVal ?? Math.max(...values), lo + 1);
+  let lo = minVal ?? Infinity;
+  let hi = maxVal ?? -Infinity;
+  if (minVal === undefined || maxVal === undefined) {
+    for (const v of values) {
+      if (minVal === undefined && v < lo) lo = v;
+      if (maxVal === undefined && v > hi) hi = v;
+    }
+  }
+  if (!Number.isFinite(lo)) lo = 0;
+  if (!Number.isFinite(hi) || hi < lo + 1) hi = lo + 1;
   const w = 136;
   const h = 28;
   const step = values.length > 1 ? w / (values.length - 1) : w;

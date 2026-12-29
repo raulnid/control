@@ -88,6 +88,8 @@ export interface DeviceRecord {
   footprint?: AgentFootprint;
 }
 
+export type HistoryRangeHours = 1 | 6 | 24 | 72 | 168;
+
 export interface TelemetrySample {
   ts: number;
   cpu_percent?: number;
@@ -98,6 +100,17 @@ export interface TelemetrySample {
   rss_kib?: number;
   lat?: number;
   lng?: number;
+}
+
+export interface TrailPoint {
+  lat: number;
+  lng: number;
+  firstTs: number;
+  lastTs: number;
+  count: number;
+  cpu_percent?: number;
+  temp_celsius?: number;
+  battery_percent?: number;
 }
 
 export interface AuditEntry {

@@ -1,7 +1,8 @@
 import { memo, useEffect, useRef } from "react";
 import maplibregl from "maplibre-gl";
-import type { DeviceRecord } from "../types";
+import type { DeviceRecord, TrailPoint } from "../types";
 import {
+  buildTrailGeoJson,
   createGeoCircle,
   effectiveLocation,
   escapeHtml,
@@ -19,6 +20,30 @@ const ACCURACY_SOURCE = "selected-accuracy-halo";
 const ACCURACY_FILL = "selected-accuracy-fill";
 const ACCURACY_STROKE = "selected-accuracy-stroke";
 
+const TRAIL_SEGMENTS_SOURCE = "selected-trail-segments";
+const TRAIL_STOPS_SOURCE = "selected-trail-stops";
+const TRAIL_ACTIVE_SOURCE = "selected-trail-active";
+
+const TRAIL_GLOW_LAYER = "selected-trail-glow";
+const TRAIL_LINE_LAYER = "selected-trail-line";
+const TRAIL_STOPS_LAYER = "selected-trail-stops-layer";
+const TRAIL_ACTIVE_HALO_LAYER = "selected-trail-active-halo";
+const TRAIL_ACTIVE_DOT_LAYER = "selected-trail-active-dot";
+
+const EMPTY_TRAIL: TrailPoint[] = [];
+const EMPTY_FC: GeoJSON.FeatureCollection = {
+  type: "FeatureCollection",
+  features: [],
+};
+const EMPTY_LINE_FC: GeoJSON.FeatureCollection<GeoJSON.LineString> = {
+  type: "FeatureCollection",
+  features: [],
+};
+const EMPTY_POINT_FC: GeoJSON.FeatureCollection<GeoJSON.Point> = {
+  type: "FeatureCollection",
+  features: [],
+};
+
 interface MapCanvasProps {
   devices: DeviceRecord[];
   selectedId: string | null;
@@ -29,6 +54,11 @@ interface MapCanvasProps {
   onSelectDevice: (id: string) => void;
   onPinPicked: (lat: number, lng: number) => void;
   focusTrigger: number;
+  trailPoints?: TrailPoint[];
+  showTrail?: boolean;
+  activeTrailIndex?: number | null;
+  fitTrailTrigger?: number;
+  onSelectTrailPoint?: (index: number) => void;
 }
 
 export const MapCanvas = memo(function MapCanvas({
@@ -41,12 +71,19 @@ export const MapCanvas = memo(function MapCanvas({
   onSelectDevice,
   onPinPicked,
   focusTrigger,
+  trailPoints = EMPTY_TRAIL,
+  showTrail = false,
+  activeTrailIndex = null,
+  fitTrailTrigger = 0,
+  onSelectTrailPoint,
 }: MapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markersRef = useRef<Map<string, maplibregl.Marker>>(new Map());
   const hasFittedInitial = useRef(false);
+  const styleReadyRef = useRef(false);
   const prevDark = useRef(dark);
+  const prevFitTrailTrigger = useRef(fitTrailTrigger);
 
   const pinningRef = useRef(pinningDevice);
   pinningRef.current = pinningDevice;
@@ -58,17 +95,35 @@ export const MapCanvas = memo(function MapCanvas({
   devicesRef.current = devices;
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+  const serverConnectedRef = useRef(serverConnected);
+  serverConnectedRef.current = serverConnected;
+  const darkRef = useRef(dark);
+  darkRef.current = dark;
+  const trailPointsRef = useRef(trailPoints);
+  trailPointsRef.current = trailPoints;
+  const showTrailRef = useRef(showTrail);
+  showTrailRef.current = showTrail;
+  const activeTrailIndexRef = useRef(activeTrailIndex);
+  activeTrailIndexRef.current = activeTrailIndex;
+  const onSelectTrailPointRef = useRef(onSelectTrailPoint);
+  onSelectTrailPointRef.current = onSelectTrailPoint;
+
+  const ensureStyleReady = (map: maplibregl.Map): boolean => {
+    if (styleReadyRef.current) return true;
+    if (!map.isStyleLoaded()) return false;
+    styleReadyRef.current = true;
+    return true;
+  };
 
   const syncAccuracyHalo = (map: maplibregl.Map) => {
-    if (!map.isStyleLoaded()) return;
+    if (!ensureStyleReady(map)) return;
 
     const dev = devicesRef.current.find((d) => d.id === selectedIdRef.current);
     const loc = dev ? effectiveLocation(dev) : undefined;
-
-    const emptyFc: GeoJSON.FeatureCollection = {
-      type: "FeatureCollection",
-      features: [],
-    };
+    const online = dev
+      ? isDeviceEffectivelyOnline(dev, serverConnectedRef.current)
+      : false;
+    const color = online ? "#34C759" : "#0A84FF";
 
     const data: GeoJSON.FeatureCollection =
       loc && loc.accuracy_m && loc.accuracy_m > 10 && loc.source !== "manual"
@@ -76,7 +131,7 @@ export const MapCanvas = memo(function MapCanvas({
             type: "FeatureCollection",
             features: [createGeoCircle(loc.lng, loc.lat, loc.accuracy_m)],
           }
-        : emptyFc;
+        : EMPTY_FC;
 
     const existing = map.getSource(ACCURACY_SOURCE) as
       | maplibregl.GeoJSONSource
@@ -90,7 +145,7 @@ export const MapCanvas = memo(function MapCanvas({
         type: "fill",
         source: ACCURACY_SOURCE,
         paint: {
-          "fill-color": dev?.online ? "#34C759" : "#007AFF",
+          "fill-color": color,
           "fill-opacity": 0.1,
         },
       });
@@ -99,7 +154,7 @@ export const MapCanvas = memo(function MapCanvas({
         type: "line",
         source: ACCURACY_SOURCE,
         paint: {
-          "line-color": dev?.online ? "#34C759" : "#007AFF",
+          "line-color": color,
           "line-opacity": 0.35,
           "line-width": 1.25,
         },
@@ -107,9 +162,229 @@ export const MapCanvas = memo(function MapCanvas({
     }
 
     if (map.getLayer(ACCURACY_FILL)) {
-      const color = dev?.online ? "#34C759" : "#0A84FF";
       map.setPaintProperty(ACCURACY_FILL, "fill-color", color);
       map.setPaintProperty(ACCURACY_STROKE, "line-color", color);
+    }
+  };
+
+  const syncTrail = (map: maplibregl.Map) => {
+    if (!ensureStyleReady(map)) return;
+
+    const dev = devicesRef.current.find((d) => d.id === selectedIdRef.current);
+    const pts = trailPointsRef.current;
+    const visible = Boolean(dev) && showTrailRef.current && pts.length >= 2;
+
+    const geo = visible
+      ? buildTrailGeoJson(pts, activeTrailIndexRef.current)
+      : {
+          segments: EMPTY_LINE_FC,
+          stops: EMPTY_POINT_FC,
+          active: EMPTY_POINT_FC,
+        };
+
+    const online = dev
+      ? isDeviceEffectivelyOnline(dev, serverConnectedRef.current)
+      : false;
+    const accent = online ? "#34C759" : "#0A84FF";
+    const strokeBg = darkRef.current ? "#1C1C1E" : "#FFFFFF";
+
+    const segSource = map.getSource(TRAIL_SEGMENTS_SOURCE) as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (segSource) {
+      segSource.setData(geo.segments);
+    } else {
+      map.addSource(TRAIL_SEGMENTS_SOURCE, {
+        type: "geojson",
+        data: geo.segments,
+      });
+    }
+
+    const stopsSource = map.getSource(TRAIL_STOPS_SOURCE) as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (stopsSource) {
+      stopsSource.setData(geo.stops);
+    } else {
+      map.addSource(TRAIL_STOPS_SOURCE, {
+        type: "geojson",
+        data: geo.stops,
+      });
+    }
+
+    const activeSource = map.getSource(TRAIL_ACTIVE_SOURCE) as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (activeSource) {
+      activeSource.setData(geo.active);
+    } else {
+      map.addSource(TRAIL_ACTIVE_SOURCE, {
+        type: "geojson",
+        data: geo.active,
+      });
+    }
+
+    if (!map.getLayer(TRAIL_GLOW_LAYER)) {
+      map.addLayer({
+        id: TRAIL_GLOW_LAYER,
+        type: "line",
+        source: TRAIL_SEGMENTS_SOURCE,
+        layout: {
+          "line-cap": "round",
+          "line-join": "round",
+        },
+        paint: {
+          "line-color": accent,
+          "line-width": 8,
+          "line-blur": 4,
+          "line-opacity": [
+            "interpolate",
+            ["linear"],
+            ["get", "progress"],
+            0,
+            0.08,
+            1,
+            0.24,
+          ],
+        },
+      });
+    } else {
+      map.setPaintProperty(TRAIL_GLOW_LAYER, "line-color", accent);
+    }
+
+    if (!map.getLayer(TRAIL_LINE_LAYER)) {
+      map.addLayer({
+        id: TRAIL_LINE_LAYER,
+        type: "line",
+        source: TRAIL_SEGMENTS_SOURCE,
+        layout: {
+          "line-cap": "round",
+          "line-join": "round",
+        },
+        paint: {
+          "line-color": accent,
+          "line-width": 2.75,
+          "line-opacity": [
+            "interpolate",
+            ["linear"],
+            ["get", "progress"],
+            0,
+            0.28,
+            1,
+            0.92,
+          ],
+        },
+      });
+    } else {
+      map.setPaintProperty(TRAIL_LINE_LAYER, "line-color", accent);
+    }
+
+    const stopColorExpr: maplibregl.ExpressionSpecification = [
+      "case",
+      ["==", ["get", "isStart"], 1],
+      strokeBg,
+      accent,
+    ];
+    const stopStrokeColorExpr: maplibregl.ExpressionSpecification = [
+      "case",
+      ["==", ["get", "isStart"], 1],
+      accent,
+      strokeBg,
+    ];
+
+    if (!map.getLayer(TRAIL_STOPS_LAYER)) {
+      map.addLayer({
+        id: TRAIL_STOPS_LAYER,
+        type: "circle",
+        source: TRAIL_STOPS_SOURCE,
+        paint: {
+          "circle-radius": [
+            "case",
+            ["==", ["get", "isStart"], 1],
+            5,
+            3.25,
+          ],
+          "circle-color": stopColorExpr,
+          "circle-stroke-color": stopStrokeColorExpr,
+          "circle-stroke-width": [
+            "case",
+            ["==", ["get", "isStart"], 1],
+            2.25,
+            1.5,
+          ],
+          "circle-opacity": [
+            "case",
+            ["==", ["get", "isStart"], 1],
+            0.95,
+            ["interpolate", ["linear"], ["get", "progress"], 0, 0.45, 1, 0.92],
+          ],
+          "circle-stroke-opacity": [
+            "case",
+            ["==", ["get", "isStart"], 1],
+            0.95,
+            ["interpolate", ["linear"], ["get", "progress"], 0, 0.55, 1, 0.95],
+          ],
+        },
+      });
+    } else {
+      map.setPaintProperty(TRAIL_STOPS_LAYER, "circle-color", stopColorExpr);
+      map.setPaintProperty(
+        TRAIL_STOPS_LAYER,
+        "circle-stroke-color",
+        stopStrokeColorExpr
+      );
+    }
+
+    if (!map.getLayer(TRAIL_ACTIVE_HALO_LAYER)) {
+      map.addLayer({
+        id: TRAIL_ACTIVE_HALO_LAYER,
+        type: "circle",
+        source: TRAIL_ACTIVE_SOURCE,
+        paint: {
+          "circle-radius": 13,
+          "circle-color": accent,
+          "circle-opacity": 0.22,
+          "circle-stroke-color": accent,
+          "circle-stroke-width": 1.5,
+          "circle-stroke-opacity": 0.55,
+        },
+      });
+    } else {
+      map.setPaintProperty(TRAIL_ACTIVE_HALO_LAYER, "circle-color", accent);
+      map.setPaintProperty(
+        TRAIL_ACTIVE_HALO_LAYER,
+        "circle-stroke-color",
+        accent
+      );
+    }
+
+    if (!map.getLayer(TRAIL_ACTIVE_DOT_LAYER)) {
+      map.addLayer({
+        id: TRAIL_ACTIVE_DOT_LAYER,
+        type: "circle",
+        source: TRAIL_ACTIVE_SOURCE,
+        paint: {
+          "circle-radius": 6,
+          "circle-color": accent,
+          "circle-stroke-color": strokeBg,
+          "circle-stroke-width": 2.5,
+        },
+      });
+    } else {
+      map.setPaintProperty(TRAIL_ACTIVE_DOT_LAYER, "circle-color", accent);
+      map.setPaintProperty(
+        TRAIL_ACTIVE_DOT_LAYER,
+        "circle-stroke-color",
+        strokeBg
+      );
+    }
+
+    if (
+      !visible &&
+      !pinningRef.current &&
+      map.getCanvas().style.cursor === "pointer"
+    ) {
+      map.getCanvas().style.cursor = "";
     }
   };
 
@@ -131,7 +406,17 @@ export const MapCanvas = memo(function MapCanvas({
     );
 
     map.on("style.load", () => {
+      styleReadyRef.current = true;
       syncAccuracyHalo(map);
+      syncTrail(map);
+    });
+
+    map.on("error", () => {
+      if (!styleReadyRef.current && map.isStyleLoaded()) {
+        styleReadyRef.current = true;
+        syncAccuracyHalo(map);
+        syncTrail(map);
+      }
     });
 
     map.on("click", (e) => {
@@ -143,9 +428,30 @@ export const MapCanvas = memo(function MapCanvas({
       }
     });
 
+    map.on("click", TRAIL_STOPS_LAYER, (e) => {
+      if (pinningRef.current) return;
+      const feat = e.features?.[0];
+      const rawIdx = feat?.properties?.index;
+      const idx = typeof rawIdx === "number" ? rawIdx : Number(rawIdx);
+      if (Number.isInteger(idx) && idx >= 0) {
+        onSelectTrailPointRef.current?.(idx);
+      }
+    });
+
+    map.on("mouseenter", TRAIL_STOPS_LAYER, () => {
+      if (!pinningRef.current) {
+        map.getCanvas().style.cursor = "pointer";
+      }
+    });
+
+    map.on("mouseleave", TRAIL_STOPS_LAYER, () => {
+      map.getCanvas().style.cursor = pinningRef.current ? "crosshair" : "";
+    });
+
     mapRef.current = map;
 
     return () => {
+      styleReadyRef.current = false;
       for (const m of markersRef.current.values()) {
         m.remove();
       }
@@ -160,6 +466,7 @@ export const MapCanvas = memo(function MapCanvas({
     const map = mapRef.current;
     if (!map || prevDark.current === dark) return;
     prevDark.current = dark;
+    styleReadyRef.current = false;
     map.setStyle(dark ? DARK_STYLE : LIGHT_STYLE);
   }, [dark]);
 
@@ -168,6 +475,14 @@ export const MapCanvas = memo(function MapCanvas({
     if (!map) return;
     map.getCanvas().style.cursor = pinningDevice ? "crosshair" : "";
   }, [pinningDevice]);
+
+  const selectedDev = selectedId
+    ? devices.find((d) => d.id === selectedId)
+    : undefined;
+  const selectedHasDevice = Boolean(selectedDev);
+  const selectedOnline = selectedDev
+    ? isDeviceEffectivelyOnline(selectedDev, serverConnected)
+    : false;
 
   useEffect(() => {
     const map = mapRef.current;
@@ -235,6 +550,22 @@ export const MapCanvas = memo(function MapCanvas({
 
   useEffect(() => {
     const map = mapRef.current;
+    if (!map) return;
+    syncTrail(map);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    trailPoints,
+    showTrail,
+    activeTrailIndex,
+    selectedId,
+    selectedHasDevice,
+    selectedOnline,
+    serverConnected,
+    dark,
+  ]);
+
+  useEffect(() => {
+    const map = mapRef.current;
     if (!map || !selectedId) return;
     const dev = devices.find((d) => d.id === selectedId);
     const loc = dev ? effectiveLocation(dev) : undefined;
@@ -250,6 +581,85 @@ export const MapCanvas = memo(function MapCanvas({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, focusTrigger]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (
+      !map ||
+      !showTrail ||
+      activeTrailIndex === null ||
+      activeTrailIndex < 0 ||
+      activeTrailIndex >= trailPoints.length
+    ) {
+      return;
+    }
+    const pt = trailPoints[activeTrailIndex];
+    if (!pt) return;
+
+    const basePad = getOpticalPadding(sidebarOpen, Boolean(selectedId));
+    const pad = {
+      ...basePad,
+      bottom: Math.max(basePad.bottom, 128),
+    };
+    const container = map.getContainer();
+    const width = container?.clientWidth ?? 0;
+    const height = container?.clientHeight ?? 0;
+    const minX = pad.left;
+    const maxX = width - pad.right;
+    const minY = pad.top;
+    const maxY = height - pad.bottom;
+
+    let outsideSafeViewport: boolean;
+    if (width > 0 && height > 0 && minX < maxX && minY < maxY) {
+      const projected = map.project([pt.lng, pt.lat]);
+      outsideSafeViewport =
+        projected.x < minX ||
+        projected.x > maxX ||
+        projected.y < minY ||
+        projected.y > maxY;
+    } else {
+      const bounds = map.getBounds();
+      outsideSafeViewport = Boolean(
+        bounds && !bounds.contains([pt.lng, pt.lat])
+      );
+    }
+
+    if (outsideSafeViewport) {
+      map.easeTo({
+        center: [pt.lng, pt.lat],
+        duration: 500,
+        padding: pad,
+        essential: true,
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTrailIndex, showTrail]);
+
+  useEffect(() => {
+    if (fitTrailTrigger <= prevFitTrailTrigger.current) {
+      prevFitTrailTrigger.current = fitTrailTrigger;
+      return;
+    }
+    prevFitTrailTrigger.current = fitTrailTrigger;
+
+    const map = mapRef.current;
+    if (!map || !showTrail || trailPoints.length < 2) return;
+
+    const bounds = new maplibregl.LngLatBounds();
+    for (const pt of trailPoints) {
+      bounds.extend([pt.lng, pt.lat]);
+    }
+    const basePad = getOpticalPadding(sidebarOpen, Boolean(selectedId));
+    map.fitBounds(bounds, {
+      padding: {
+        ...basePad,
+        bottom: Math.max(basePad.bottom, 128),
+      },
+      maxZoom: 15.2,
+      duration: 950,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitTrailTrigger]);
 
   return (
     <div

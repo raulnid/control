@@ -8,8 +8,15 @@ import { AuditModal } from "../src/components/AuditModal";
 import { Sidebar } from "../src/components/Sidebar";
 import { DeviceInspector } from "../src/components/DeviceInspector";
 import { MapCanvas, updatePinElement } from "../src/components/MapCanvas";
+import { TrailTimelineBar } from "../src/components/TrailTimelineBar";
 import { App } from "../src/App";
-import type { DeviceKind, DeviceRecord } from "../src/types";
+import { formatDistance, trailDistanceMeters } from "../src/utils";
+import type {
+  DeviceKind,
+  DeviceRecord,
+  TelemetrySample,
+  TrailPoint,
+} from "../src/types";
 
 function sampleDevice(overrides: Partial<DeviceRecord> = {}): DeviceRecord {
   return {
@@ -300,6 +307,278 @@ test("DeviceInspector renders Wake PC when offline and null when no device selec
   assert.equal(empty, "");
 });
 
+test("DeviceInspector renders history range selector, 7d sparklines, and Trail + Fit controls", () => {
+  const dev = sampleDevice();
+  const baseTs = 1_700_000_000;
+  const history: TelemetrySample[] = [
+    {
+      ts: baseTs,
+      cpu_percent: 18,
+      temp_celsius: 41,
+      mem_used_mib: 4096,
+      mem_total_mib: 16384,
+      battery_percent: 90,
+      lat: 40.4168,
+      lng: -3.7038,
+    },
+    {
+      ts: baseTs + 3600,
+      cpu_percent: 32,
+      temp_celsius: 48,
+      mem_used_mib: 6144,
+      mem_total_mib: 16384,
+      battery_percent: 74,
+      lat: 40.4245,
+      lng: -3.6885,
+    },
+  ];
+  const trailPoints: TrailPoint[] = [
+    { lat: 40.4168, lng: -3.7038, firstTs: baseTs, lastTs: baseTs + 600, count: 2 },
+    { lat: 40.4245, lng: -3.6885, firstTs: baseTs + 3600, lastTs: baseTs + 3600, count: 1 },
+  ];
+
+  const baseProps = {
+    device: dev,
+    allDevices: [dev],
+    serverConnected: true,
+    nowMs: (baseTs + 3700) * 1000,
+    pinning: false,
+    history,
+    historyHours: 168 as const,
+    historyLoading: false,
+    trailPoints,
+    showTrail: true,
+    onChangeHistoryHours: () => {},
+    onToggleTrail: () => {},
+    onFitTrail: () => {},
+    onClose: () => {},
+    onRename: async () => {},
+    onChangeKind: async () => {},
+    onPower: async () => {},
+    onLocate: async () => {},
+    onUpdateAgent: async () => {},
+    onToggleCanary: async () => {},
+    onRevoke: async () => {},
+    onUnrevoke: async () => {},
+    onStartPin: () => {},
+    onClearPin: async () => {},
+    onDelete: async () => {},
+    onFocusMap: () => {},
+    onCopy: () => {},
+  };
+
+  const html = renderToStaticMarkup(React.createElement(DeviceInspector, baseProps));
+  for (const label of ["1h", "6h", "24h", "3d", "7d"]) {
+    assert.ok(html.includes(`>${label}</button>`), `missing preset ${label}`);
+  }
+  assert.match(html, /aria-pressed="true"[^>]*>7d<\/button>/);
+  assert.match(html, /aria-pressed="false"[^>]*>24h<\/button>/);
+  assert.ok(html.includes("CPU 7d"));
+  assert.ok(html.includes("Temp 7d"));
+  assert.ok(html.includes("RAM 7d"));
+  assert.ok(html.includes("Battery 7d"));
+  assert.ok(html.includes("<polyline"));
+  assert.ok(html.includes("Trail · "));
+  assert.ok(html.includes(">Fit</span>"));
+
+  // When showTrail is false, Trail button stays visible but Fit is omitted
+  const htmlHiddenTrail = renderToStaticMarkup(
+    React.createElement(DeviceInspector, { ...baseProps, showTrail: false })
+  );
+  assert.ok(htmlHiddenTrail.includes("Trail · "));
+  assert.ok(!htmlHiddenTrail.includes(">Fit</span>"));
+});
+
+test("DeviceInspector renders loading state and empty/stationary states for selected history range", () => {
+  const dev = sampleDevice();
+  const baseProps = {
+    device: dev,
+    allDevices: [dev],
+    serverConnected: true,
+    nowMs: Date.now(),
+    pinning: false,
+    history: [] as TelemetrySample[],
+    trailPoints: [] as TrailPoint[],
+    showTrail: false,
+    onClose: () => {},
+    onRename: async () => {},
+    onChangeKind: async () => {},
+    onPower: async () => {},
+    onLocate: async () => {},
+    onUpdateAgent: async () => {},
+    onToggleCanary: async () => {},
+    onRevoke: async () => {},
+    onUnrevoke: async () => {},
+    onStartPin: () => {},
+    onClearPin: async () => {},
+    onDelete: async () => {},
+    onFocusMap: () => {},
+    onCopy: () => {},
+  };
+
+  const loadingHtml = renderToStaticMarkup(
+    React.createElement(DeviceInspector, {
+      ...baseProps,
+      historyHours: 72,
+      historyLoading: true,
+    })
+  );
+  assert.match(loadingHtml, /aria-pressed="true"[^>]*>3d<\/button>/);
+  assert.ok(loadingHtml.includes("Loading 3d history..."));
+  assert.ok(loadingHtml.includes("Loading trail..."));
+  assert.ok(!loadingHtml.includes("Stationary (3d)"));
+
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(DeviceInspector, {
+      ...baseProps,
+      historyHours: 168,
+      historyLoading: false,
+      trailPoints: [
+        { lat: 40.4168, lng: -3.7038, firstTs: 1000, lastTs: 2000, count: 5 },
+      ],
+    })
+  );
+  assert.ok(emptyHtml.includes("No 7d telemetry samples yet"));
+  assert.ok(emptyHtml.includes("Stationary (7d)"));
+  assert.ok(!emptyHtml.includes("Trail · "));
+});
+
+// --- TrailTimelineBar (3 tests) ---
+test("TrailTimelineBar returns empty markup when fewer than 2 trail points", () => {
+  const empty = renderToStaticMarkup(
+    React.createElement(TrailTimelineBar, {
+      deviceName: "ThinkPad X1",
+      trailPoints: [],
+      historyHours: 168,
+      activeIndex: 0,
+      nowMs: 1_700_005_000_000,
+      onChangeIndex: () => {},
+      onFitTrail: () => {},
+      onClose: () => {},
+    })
+  );
+  assert.equal(empty, "");
+
+  const single = renderToStaticMarkup(
+    React.createElement(TrailTimelineBar, {
+      deviceName: "ThinkPad X1",
+      trailPoints: [
+        { lat: 40.4168, lng: -3.7038, firstTs: 1_700_000_000, lastTs: 1_700_000_600, count: 3 },
+      ],
+      historyHours: 24,
+      activeIndex: 0,
+      nowMs: 1_700_005_000_000,
+      onChangeIndex: () => {},
+      onFitTrail: () => {},
+      onClose: () => {},
+    })
+  );
+  assert.equal(single, "");
+});
+
+test("TrailTimelineBar renders metadata, scrubber, dwell badge, telemetry badges, and coordinates", () => {
+  const baseTs = 1_700_000_000;
+  const trailPoints: TrailPoint[] = [
+    {
+      lat: 40.4168,
+      lng: -3.7038,
+      firstTs: baseTs,
+      lastTs: baseTs + 1200,
+      count: 3,
+      temp_celsius: 41.2,
+      battery_percent: 91,
+    },
+    {
+      lat: 40.4228,
+      lng: -3.6918,
+      firstTs: baseTs + 3600,
+      lastTs: baseTs + 9000, // 5400s dwell -> "1h 30m"
+      count: 9,
+      temp_celsius: 45.4,
+      battery_percent: 78,
+    },
+    {
+      lat: 40.4245,
+      lng: -3.6885,
+      firstTs: baseTs + 10_000,
+      lastTs: baseTs + 10_030,
+      count: 2,
+    },
+  ];
+  const expectedDist = formatDistance(trailDistanceMeters(trailPoints));
+
+  const html = renderToStaticMarkup(
+    React.createElement(TrailTimelineBar, {
+      deviceName: "ThinkPad X1",
+      trailPoints,
+      historyHours: 168,
+      activeIndex: 1,
+      nowMs: (baseTs + 10_500) * 1000,
+      onChangeIndex: () => {},
+      onFitTrail: () => {},
+      onClose: () => {},
+    })
+  );
+
+  assert.ok(html.includes("ThinkPad X1 Trail"));
+  assert.ok(html.includes(">7d</span>"));
+  assert.ok(html.includes(`3 stops · ${expectedDist}`));
+  assert.ok(html.includes('aria-label="Fit entire trail on map"'));
+  assert.ok(html.includes('aria-label="Hide location trail"'));
+  assert.ok(html.includes('type="range"'));
+  assert.ok(html.includes('min="0"'));
+  assert.ok(html.includes('max="2"'));
+  assert.ok(html.includes('value="1"'));
+  assert.ok(html.includes("2/3"));
+  assert.ok(html.includes("1h 30m"));
+  assert.ok(html.includes("45°C"));
+  assert.ok(html.includes("78%"));
+  assert.ok(html.includes("40.4228, -3.6918"));
+});
+
+test("TrailTimelineBar clamps null and out-of-range activeIndex to latest stop", () => {
+  const baseTs = 1_700_000_000;
+  const trailPoints: TrailPoint[] = [
+    {
+      lat: 40.4168,
+      lng: -3.7038,
+      firstTs: baseTs,
+      lastTs: baseTs + 3600,
+      count: 5,
+      temp_celsius: 40,
+      battery_percent: 90,
+    },
+    {
+      lat: 40.4378,
+      lng: -3.713,
+      firstTs: baseTs + 7200,
+      lastTs: baseTs + 7230, // < 60s dwell -> no dwell badge
+      count: 2,
+    },
+  ];
+
+  for (const activeIndex of [null, -1, 99]) {
+    const html = renderToStaticMarkup(
+      React.createElement(TrailTimelineBar, {
+        deviceName: "ThinkPad X1",
+        trailPoints,
+        historyHours: 24,
+        activeIndex,
+        nowMs: (baseTs + 7300) * 1000,
+        onChangeIndex: () => {},
+        onFitTrail: () => {},
+        onClose: () => {},
+      })
+    );
+    assert.ok(html.includes('max="1"'));
+    assert.ok(html.includes('value="1"'));
+    assert.ok(html.includes("2/2"));
+    assert.ok(html.includes("40.4378, -3.7130"));
+    assert.ok(!html.includes("°C"));
+    assert.ok(!html.includes("1h 0m"));
+  }
+});
+
 // --- MapCanvas & updatePinElement (C17: 4 tests) ---
 test("MapCanvas renders full-viewport container for light and dark themes", () => {
   const light = renderToStaticMarkup(
@@ -330,6 +609,35 @@ test("MapCanvas renders full-viewport container for light and dark themes", () =
     })
   );
   assert.ok(dark.includes("fixed inset-0"));
+});
+
+test("MapCanvas renders cleanly with active location trail props in light and dark modes", () => {
+  const trailPoints: TrailPoint[] = [
+    { lat: 40.4168, lng: -3.7038, firstTs: 1000, lastTs: 1600, count: 3 },
+    { lat: 40.4245, lng: -3.6885, firstTs: 2000, lastTs: 2400, count: 2 },
+  ];
+
+  for (const dark of [false, true]) {
+    const html = renderToStaticMarkup(
+      React.createElement(MapCanvas, {
+        devices: [sampleDevice()],
+        selectedId: "node1",
+        serverConnected: true,
+        sidebarOpen: true,
+        dark,
+        pinningDevice: null,
+        onSelectDevice: () => {},
+        onPinPicked: () => {},
+        focusTrigger: 0,
+        trailPoints,
+        showTrail: true,
+        activeTrailIndex: 0,
+        fitTrailTrigger: 1,
+        onSelectTrailPoint: () => {},
+      })
+    );
+    assert.ok(html.includes("fixed inset-0"));
+  }
 });
 
 test("updatePinElement escapes HTML in device names and shows amber stale dot when disconnected (C17)", () => {

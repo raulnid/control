@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Pin, X } from "lucide-react";
 import {
   deleteDevice,
   eventsUrl,
+  fetchDeviceHistory,
   fetchHealth,
   locateDevice,
   patchDevice,
@@ -17,15 +18,22 @@ import { AuditModal } from "./components/AuditModal";
 import { DeviceInspector } from "./components/DeviceInspector";
 import { MapCanvas } from "./components/MapCanvas";
 import { Sidebar } from "./components/Sidebar";
+import { TrailTimelineBar } from "./components/TrailTimelineBar";
 import type {
   DeviceKind,
   DeviceRecord,
   HealthInfo,
+  HistoryRangeHours,
   PowerAction,
+  TelemetrySample,
   ToastItem,
   UiEvent,
 } from "./types";
-import { applyUiEvent } from "./utils";
+import {
+  appendLiveTelemetrySample,
+  applyUiEvent,
+  extractLocationTrail,
+} from "./utils";
 
 export function App() {
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
@@ -38,6 +46,12 @@ export function App() {
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [auditModalOpen, setAuditModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [historyHours, setHistoryHours] = useState<HistoryRangeHours>(24);
+  const [history, setHistory] = useState<TelemetrySample[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [showTrail, setShowTrail] = useState(true);
+  const [activeTrailIndex, setActiveTrailIndex] = useState<number | null>(null);
+  const [fitTrailTrigger, setFitTrailTrigger] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [dark, setDark] = useState<boolean>(() => {
     const saved = localStorage.getItem("control-theme");
@@ -46,21 +60,39 @@ export function App() {
     return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
   });
 
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const historyHoursRef = useRef<HistoryRangeHours>(historyHours);
+  historyHoursRef.current = historyHours;
+  const pendingFitAfterFetchRef = useRef(false);
+
   // Sync dark class on <html>
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
     localStorage.setItem("control-theme", dark ? "dark" : "light");
   }, [dark]);
 
+  const selectedDevice = devices.find((d) => d.id === selectedId) ?? null;
+  const trailPoints = useMemo(() => extractLocationTrail(history), [history]);
+  const trailVisible = Boolean(
+    selectedDevice && showTrail && trailPoints.length >= 2 && !pinningDevice
+  );
+  const clampedActiveTrailIndex =
+    activeTrailIndex !== null &&
+    activeTrailIndex >= 0 &&
+    activeTrailIndex < trailPoints.length
+      ? activeTrailIndex
+      : null;
+
   const hasOffline = useMemo(() => devices.some((d) => !d.online), [devices]);
 
-  // Tick relative timestamps only when at least one device is offline
+  // Tick relative timestamps when at least one device is offline or a trail timeline is open
   useEffect(() => {
-    if (!hasOffline) return;
+    if (!hasOffline && !trailVisible) return;
     setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 10_000);
     return () => clearInterval(id);
-  }, [hasOffline]);
+  }, [hasOffline, trailVisible]);
 
   const pushToast = useCallback(
     (text: string, tone: ToastItem["tone"] = "neutral") => {
@@ -111,6 +143,16 @@ export function App() {
             return;
           }
           setDevices((prev) => applyUiEvent(prev, event).devices);
+          if (
+            event.type === "device_updated" &&
+            event.device.online &&
+            event.device.id === selectedIdRef.current
+          ) {
+            const hours = historyHoursRef.current;
+            setHistory((prev) =>
+              appendLiveTelemetrySample(prev, event.device, hours)
+            );
+          }
           if (event.type === "device_removed") {
             setSelectedId((prev) => (prev === event.device_id ? null : prev));
           }
@@ -136,9 +178,47 @@ export function App() {
     };
   }, [pushToast]);
 
-  const selectedDevice = devices.find((d) => d.id === selectedId) ?? null;
+  // Load synchronized telemetry & location history for the selected device and time window
+  useEffect(() => {
+    if (!selectedId) {
+      setHistory([]);
+      setActiveTrailIndex(null);
+      setHistoryLoading(false);
+      pendingFitAfterFetchRef.current = false;
+      return;
+    }
+
+    let active = true;
+    setHistory([]);
+    setActiveTrailIndex(null);
+    setHistoryLoading(true);
+
+    fetchDeviceHistory(selectedId, historyHours)
+      .then((samples) => {
+        if (!active) return;
+        setHistory(samples);
+        setHistoryLoading(false);
+        if (pendingFitAfterFetchRef.current) {
+          pendingFitAfterFetchRef.current = false;
+          if (extractLocationTrail(samples).length >= 2) {
+            setFitTrailTrigger((n) => n + 1);
+          }
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setHistory([]);
+        setHistoryLoading(false);
+        pendingFitAfterFetchRef.current = false;
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedId, historyHours]);
 
   const handleSelectDevice = useCallback((id: string) => {
+    pendingFitAfterFetchRef.current = false;
     setSelectedId(id);
     setFocusTrigger((n) => n + 1);
   }, []);
@@ -301,11 +381,41 @@ export function App() {
   const handleCloseInspector = useCallback(() => {
     setSelectedId(null);
     setPinningDevice(null);
+    setActiveTrailIndex(null);
   }, []);
   const handleStartPin = useCallback((dev: DeviceRecord) => {
     setPinningDevice((cur) => (cur?.id === dev.id ? null : dev));
   }, []);
   const handleFocusMap = useCallback(() => setFocusTrigger((n) => n + 1), []);
+  const handleChangeHistoryHours = useCallback(
+    (hours: HistoryRangeHours) => {
+      if (hours === historyHours) return;
+      if (showTrail) {
+        pendingFitAfterFetchRef.current = true;
+      }
+      setHistoryHours(hours);
+    },
+    [historyHours, showTrail]
+  );
+  const handleToggleTrail = useCallback(() => {
+    if (showTrail) {
+      setShowTrail(false);
+      setActiveTrailIndex(null);
+    } else {
+      setShowTrail(true);
+      setFitTrailTrigger((n) => n + 1);
+    }
+  }, [showTrail]);
+  const handleHideTrail = useCallback(() => {
+    setShowTrail(false);
+    setActiveTrailIndex(null);
+  }, []);
+  const handleFitTrail = useCallback(() => {
+    setFitTrailTrigger((n) => n + 1);
+  }, []);
+  const handleSelectTrailPoint = useCallback((index: number) => {
+    setActiveTrailIndex(index);
+  }, []);
 
   return (
     <div className="relative w-full h-full overflow-hidden">
@@ -320,6 +430,11 @@ export function App() {
         onSelectDevice={handleSelectDevice}
         onPinPicked={handlePinPicked}
         focusTrigger={focusTrigger}
+        trailPoints={trailPoints}
+        showTrail={trailVisible}
+        activeTrailIndex={clampedActiveTrailIndex}
+        fitTrailTrigger={fitTrailTrigger}
+        onSelectTrailPoint={handleSelectTrailPoint}
       />
 
       {/* Disconnected Banner (prevents acting on stale online indicators) */}
@@ -385,6 +500,14 @@ export function App() {
             serverConnected={connected}
             nowMs={nowMs}
             pinning={pinningDevice?.id === selectedDevice.id}
+            history={history}
+            historyHours={historyHours}
+            historyLoading={historyLoading}
+            trailPoints={trailPoints}
+            showTrail={showTrail}
+            onChangeHistoryHours={handleChangeHistoryHours}
+            onToggleTrail={handleToggleTrail}
+            onFitTrail={handleFitTrail}
             onClose={handleCloseInspector}
             onRename={handleRename}
             onChangeKind={handleChangeKind}
@@ -399,6 +522,22 @@ export function App() {
             onDelete={handleDelete}
             onFocusMap={handleFocusMap}
             onCopy={handleCopy}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Bottom Floating Location Trail Scrubber */}
+      <AnimatePresence>
+        {trailVisible && selectedDevice && (
+          <TrailTimelineBar
+            deviceName={selectedDevice.name}
+            trailPoints={trailPoints}
+            historyHours={historyHours}
+            activeIndex={clampedActiveTrailIndex}
+            nowMs={nowMs}
+            onChangeIndex={handleSelectTrailPoint}
+            onFitTrail={handleFitTrail}
+            onClose={handleHideTrail}
           />
         )}
       </AnimatePresence>
@@ -421,7 +560,11 @@ export function App() {
       </AnimatePresence>
 
       {/* Bottom Floating Notion-Style Toasts */}
-      <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-none">
+      <div
+        className={`fixed ${
+          trailVisible ? "bottom-32" : "bottom-5"
+        } left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-none transition-[bottom] duration-200`}
+      >
         <AnimatePresence>
           {toasts.map((toast) => (
             <motion.div

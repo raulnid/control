@@ -22,8 +22,15 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 /// Hard ceiling on tracked devices to bound memory even if an enrolled client misbehaves.
 pub const MAX_DEVICES: usize = 512;
 const MAX_MEM_HISTORY_PER_DEVICE: usize = 1440; // 24h at 1 sample/min
+const MAX_MEM_COARSE_HISTORY_PER_DEVICE: usize = 864; // days 2..7 at 10-min intervals
+const COARSE_INTERVAL_SECS: u64 = 600;
+const COARSE_MOVE_INTERVAL_SECS: u64 = 60;
+const HISTORY_RETENTION_SECS: u64 = 7 * 86400;
 const MAX_MEM_AUDIT_ENTRIES: usize = 500;
 const SAMPLE_INTERVAL_SECS: u64 = 60;
+const MOVE_SAMPLE_INTERVAL_SECS: u64 = 10;
+/// ~22m coordinate delta threshold for recording a location-trail point ahead of the 60s throttle.
+const MOVE_THRESHOLD_DEG: f64 = 0.0002;
 const PENDING_COMMAND_TTL: Duration = Duration::from_secs(900);
 const MAX_PENDING_COMMANDS: usize = 4096;
 /// Samples kept for retry while Postgres is unreachable (10 min for a full fleet).
@@ -96,6 +103,8 @@ pub struct AppState {
     revoked: RwLock<HashMap<String, RevokedCert>>,
     /// In-memory telemetry history ring buffer (mirrored to Postgres when enabled).
     history: RwLock<HashMap<String, VecDeque<TelemetrySample>>>,
+    /// Coarse 10-min archive for days 2..7 when running without PostgreSQL (bounded to 864/device).
+    coarse_history: RwLock<HashMap<String, VecDeque<TelemetrySample>>>,
     /// In-memory audit log ring buffer (mirrored to Postgres when enabled).
     audit: RwLock<VecDeque<AuditEntry>>,
     /// Tracks outstanding commands (`command_id -> PendingCommand`) so agents can only ack their own.
@@ -186,11 +195,14 @@ impl AppState {
             .collect();
 
         let seeded_demo = meta.seed_demo && loaded.is_empty();
-        if seeded_demo {
+        let (initial_history, initial_coarse) = if seeded_demo {
             for dev in demo_devices() {
                 loaded.insert(dev.id.clone(), dev);
             }
-        }
+            demo_history_seed()
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
 
         let revoked_list: Vec<RevokedCert> = if let Some(from_db) = meta.initial_revoked {
             from_db
@@ -269,7 +281,8 @@ impl AppState {
             connections: RwLock::new(HashMap::new()),
             cert_owners: RwLock::new(loaded_owners),
             revoked: RwLock::new(loaded_revoked),
-            history: RwLock::new(HashMap::new()),
+            history: RwLock::new(initial_history),
+            coarse_history: RwLock::new(initial_coarse),
             audit: RwLock::new(VecDeque::with_capacity(64)),
             pending_commands: RwLock::new(HashMap::new()),
             last_update_push: RwLock::new(HashMap::new()),
@@ -583,15 +596,22 @@ impl AppState {
     }
 
     fn maybe_record_sample(&self, dev: &DeviceRecord, now: u64) {
-        let mut hist = self.history.write().unwrap();
-        if hist
-            .get(&dev.id)
-            .and_then(VecDeque::back)
-            .is_some_and(|last| now.saturating_sub(last.ts) < SAMPLE_INTERVAL_SECS)
-        {
-            return;
-        }
         let loc = dev.effective_location();
+        let mut hist = self.history.write().unwrap();
+        if let Some(last) = hist.get(&dev.id).and_then(VecDeque::back) {
+            let elapsed = now.saturating_sub(last.ts);
+            let moved = match (loc, last.lat, last.lng) {
+                (Some(cur), Some(plat), Some(plng)) => {
+                    (cur.lat - plat).abs() >= MOVE_THRESHOLD_DEG
+                        || (cur.lng - plng).abs() >= MOVE_THRESHOLD_DEG
+                }
+                (Some(_), None, _) | (Some(_), _, None) => true,
+                _ => false,
+            };
+            if elapsed < SAMPLE_INTERVAL_SECS && !(moved && elapsed >= MOVE_SAMPLE_INTERVAL_SECS) {
+                return;
+            }
+        }
         let sample = TelemetrySample {
             ts: now,
             cpu_percent: dev.footprint.as_ref().and_then(|f| f.cpu_percent),
@@ -612,24 +632,74 @@ impl AppState {
         let q = hist
             .entry(dev.id.clone())
             .or_insert_with(|| VecDeque::with_capacity(64));
-        if q.len() >= MAX_MEM_HISTORY_PER_DEVICE {
-            q.pop_front();
-        }
+        let evicted = if q.len() >= MAX_MEM_HISTORY_PER_DEVICE {
+            q.pop_front()
+        } else {
+            None
+        };
         q.push_back(sample);
+        drop(hist);
+
+        if let Some(old) = evicted
+            && self.db.is_none()
+        {
+            let mut coarse = self.coarse_history.write().unwrap();
+            let cq = coarse
+                .entry(dev.id.clone())
+                .or_insert_with(|| VecDeque::with_capacity(64));
+            let cutoff = now.saturating_sub(HISTORY_RETENTION_SECS);
+            while cq.front().is_some_and(|s| s.ts < cutoff) {
+                cq.pop_front();
+            }
+            if old.ts >= cutoff {
+                let should_archive = cq.back().is_none_or(|prev| {
+                    let gap = old.ts.saturating_sub(prev.ts);
+                    let moved = match (old.lat, old.lng, prev.lat, prev.lng) {
+                        (Some(a), Some(b), Some(c), Some(d)) => {
+                            (a - c).abs() >= MOVE_THRESHOLD_DEG
+                                || (b - d).abs() >= MOVE_THRESHOLD_DEG
+                        }
+                        (Some(_), Some(_), None, _) | (Some(_), Some(_), _, None) => true,
+                        _ => false,
+                    };
+                    gap >= COARSE_INTERVAL_SECS || (moved && gap >= COARSE_MOVE_INTERVAL_SECS)
+                });
+                if should_archive {
+                    if cq.len() >= MAX_MEM_COARSE_HISTORY_PER_DEVICE {
+                        cq.pop_front();
+                    }
+                    cq.push_back(old);
+                }
+            }
+        }
     }
 
     pub async fn get_history(&self, device_id: &str, hours: u64) -> Vec<TelemetrySample> {
         let hours = hours.clamp(1, 168);
         let since = now_unix_secs().saturating_sub(hours * 3600);
+        let bucket = crate::db::history_bucket_secs(hours);
         if let Some(ref db) = self.db
-            && let Ok(rows) = db.query_history(device_id, since, 2000).await
+            && let Ok(rows) = db.query_history(device_id, since, bucket, 2400).await
+            && !rows.is_empty()
         {
             return rows;
         }
-        let hist = self.history.read().unwrap();
-        hist.get(device_id)
-            .map(|q| q.iter().filter(|s| s.ts >= since).cloned().collect())
-            .unwrap_or_default()
+        let mut combined: Vec<TelemetrySample> = Vec::new();
+        {
+            let coarse = self.coarse_history.read().unwrap();
+            if let Some(cq) = coarse.get(device_id) {
+                combined.extend(cq.iter().filter(|s| s.ts >= since).cloned());
+            }
+        }
+        {
+            let hist = self.history.read().unwrap();
+            if let Some(q) = hist.get(device_id) {
+                combined.extend(q.iter().filter(|s| s.ts >= since).cloned());
+            }
+        }
+        combined.sort_by_key(|s| s.ts);
+        combined.dedup_by_key(|s| s.ts);
+        downsample_samples(combined, bucket)
     }
 
     pub fn record_audit(
@@ -1097,6 +1167,7 @@ impl AppState {
         self.canary_soak_started.write().unwrap().remove(device_id);
         self.canary_pushed_sha.write().unwrap().remove(device_id);
         self.history.write().unwrap().remove(device_id);
+        self.coarse_history.write().unwrap().remove(device_id);
         let existed = self.devices.write().unwrap().remove(device_id).is_some();
         if existed {
             if let Err(e) = self.flush_now() {
@@ -1548,6 +1619,146 @@ pub fn server_rss_kib() -> u64 {
     }
 }
 
+/// Downsample chronologically sorted `TelemetrySample`s into fixed `bucket_secs` windows.
+/// Averages scalar telemetry metrics while preserving the latest valid `(lat, lng)` pair in
+/// each bucket (never averaging geographic coordinates across stops).
+pub fn downsample_samples(samples: Vec<TelemetrySample>, bucket_secs: u64) -> Vec<TelemetrySample> {
+    if bucket_secs == 0 || samples.len() <= 1 {
+        return samples;
+    }
+
+    let mut out = Vec::new();
+    let mut cur_bucket: Option<u64> = None;
+    let mut max_ts: u64 = 0;
+    let mut cpu_sum = 0.0f64;
+    let mut cpu_cnt = 0u32;
+    let mut temp_sum = 0.0f64;
+    let mut temp_cnt = 0u32;
+    let mut mem_sum = 0u128;
+    let mut mem_cnt = 0u32;
+    let mut mem_total: Option<u64> = None;
+    let mut bat_sum = 0u64;
+    let mut bat_cnt = 0u32;
+    let mut rss_sum = 0u128;
+    let mut rss_cnt = 0u32;
+    let mut latest_coords: Option<(f64, f64)> = None;
+
+    let flush = |out: &mut Vec<TelemetrySample>,
+                 max_ts: u64,
+                 cpu_sum: f64,
+                 cpu_cnt: u32,
+                 temp_sum: f64,
+                 temp_cnt: u32,
+                 mem_sum: u128,
+                 mem_cnt: u32,
+                 mem_total: Option<u64>,
+                 bat_sum: u64,
+                 bat_cnt: u32,
+                 rss_sum: u128,
+                 rss_cnt: u32,
+                 latest_coords: Option<(f64, f64)>| {
+        out.push(TelemetrySample {
+            ts: max_ts,
+            cpu_percent: (cpu_cnt > 0).then(|| (cpu_sum / f64::from(cpu_cnt)) as f32),
+            temp_celsius: (temp_cnt > 0).then(|| (temp_sum / f64::from(temp_cnt)) as f32),
+            mem_used_mib: (mem_cnt > 0)
+                .then(|| ((mem_sum + u128::from(mem_cnt) / 2) / u128::from(mem_cnt)) as u64),
+            mem_total_mib: mem_total,
+            battery_percent: (bat_cnt > 0).then(|| {
+                (((bat_sum + u64::from(bat_cnt) / 2) / u64::from(bat_cnt)).min(100)) as u8
+            }),
+            rss_kib: (rss_cnt > 0)
+                .then(|| ((rss_sum + u128::from(rss_cnt) / 2) / u128::from(rss_cnt)) as u64),
+            lat: latest_coords.map(|(lat, _)| lat),
+            lng: latest_coords.map(|(_, lng)| lng),
+        });
+    };
+
+    for s in samples {
+        let b = s.ts / bucket_secs;
+        if cur_bucket.is_some_and(|prev| prev != b) {
+            flush(
+                &mut out,
+                max_ts,
+                cpu_sum,
+                cpu_cnt,
+                temp_sum,
+                temp_cnt,
+                mem_sum,
+                mem_cnt,
+                mem_total,
+                bat_sum,
+                bat_cnt,
+                rss_sum,
+                rss_cnt,
+                latest_coords,
+            );
+            cpu_sum = 0.0;
+            cpu_cnt = 0;
+            temp_sum = 0.0;
+            temp_cnt = 0;
+            mem_sum = 0;
+            mem_cnt = 0;
+            mem_total = None;
+            bat_sum = 0;
+            bat_cnt = 0;
+            rss_sum = 0;
+            rss_cnt = 0;
+            latest_coords = None;
+            max_ts = 0;
+        }
+        cur_bucket = Some(b);
+        max_ts = max_ts.max(s.ts);
+        if let Some(v) = s.cpu_percent {
+            cpu_sum += f64::from(v);
+            cpu_cnt += 1;
+        }
+        if let Some(v) = s.temp_celsius {
+            temp_sum += f64::from(v);
+            temp_cnt += 1;
+        }
+        if let Some(v) = s.mem_used_mib {
+            mem_sum += u128::from(v);
+            mem_cnt += 1;
+        }
+        if let Some(v) = s.mem_total_mib {
+            mem_total = Some(mem_total.map_or(v, |prev| prev.max(v)));
+        }
+        if let Some(v) = s.battery_percent {
+            bat_sum += u64::from(v);
+            bat_cnt += 1;
+        }
+        if let Some(v) = s.rss_kib {
+            rss_sum += u128::from(v);
+            rss_cnt += 1;
+        }
+        if let (Some(lat), Some(lng)) = (s.lat, s.lng) {
+            latest_coords = Some((lat, lng));
+        }
+    }
+
+    if cur_bucket.is_some() {
+        flush(
+            &mut out,
+            max_ts,
+            cpu_sum,
+            cpu_cnt,
+            temp_sum,
+            temp_cnt,
+            mem_sum,
+            mem_cnt,
+            mem_total,
+            bat_sum,
+            bat_cnt,
+            rss_sum,
+            rss_cnt,
+            latest_coords,
+        );
+    }
+
+    out
+}
+
 /// Optional sample devices when started with `--demo`.
 fn demo_devices() -> Vec<DeviceRecord> {
     let now = now_unix_secs();
@@ -1713,6 +1924,143 @@ fn demo_devices() -> Vec<DeviceRecord> {
             }),
         },
     ]
+}
+
+/// Seed deterministic 7-day telemetry and a realistic multi-stop location trail for `--demo` mode.
+#[allow(clippy::type_complexity)]
+fn demo_history_seed() -> (
+    HashMap<String, VecDeque<TelemetrySample>>,
+    HashMap<String, VecDeque<TelemetrySample>>,
+) {
+    let now = now_unix_secs();
+    let mut recent_map: HashMap<String, VecDeque<TelemetrySample>> = HashMap::new();
+    let mut coarse_map: HashMap<String, VecDeque<TelemetrySample>> = HashMap::new();
+
+    // ThinkPad X1: 7-day Madrid commute & cafe trail + realistic CPU/temp/RAM/battery cycles
+    let thinkpad_stops: &[(u64, f64, f64)] = &[
+        (168 * 3600, 40.4168, -3.7038), // Day -7: Home Office (Sol)
+        (140 * 3600, 40.4378, -3.7130), // Day -6: Chamberi Coworking
+        (112 * 3600, 40.4168, -3.7038), // Day -5: Home Office
+        (88 * 3600, 40.4272, -3.6860),  // Day -4: Salamanca Studio
+        (64 * 3600, 40.4168, -3.7038),  // Day -3: Home Office
+        (36 * 3600, 40.4090, -3.6922),  // Day -2: Atocha Cafe
+        (18 * 3600, 40.4168, -3.7038),  // Yesterday evening: Home Office
+        (8 * 3600, 40.4202, -3.6965),   // This morning: Paseo del Prado
+        (3 * 3600, 40.4228, -3.6918),   // Midday: Cibeles Coffee
+        (2400, 40.4245, -3.6885),       // Last 40m: Retiro Cafe
+    ];
+    let coord_at = |age_secs: u64| -> (f64, f64) {
+        for &(stop_age, lat, lng) in thinkpad_stops.iter().rev() {
+            if age_secs <= stop_age {
+                return (lat, lng);
+            }
+        }
+        (40.4168, -3.7038)
+    };
+
+    let mut tp_coarse = VecDeque::with_capacity(200);
+    let mut tp_recent = VecDeque::with_capacity(144);
+    let mut hm_coarse = VecDeque::with_capacity(200);
+    let mut hm_recent = VecDeque::with_capacity(144);
+    let mut ws_coarse = VecDeque::with_capacity(200);
+    let mut ws_recent = VecDeque::with_capacity(144);
+
+    // Days 2..7 (every 30 min -> 288 points)
+    for step in (48..=336).rev() {
+        let age = step * 1800;
+        let ts = now.saturating_sub(age);
+        let phase = (step as f64) * 0.35;
+        let (lat, lng) = coord_at(age);
+        tp_coarse.push_back(TelemetrySample {
+            ts,
+            cpu_percent: Some(
+                (14.0 + (phase.sin() * 11.0 + (phase * 0.4).cos() * 6.0).abs()) as f32,
+            ),
+            temp_celsius: Some((43.0 + phase.sin() * 6.5) as f32),
+            mem_used_mib: Some((5200.0 + phase.cos() * 900.0) as u64),
+            mem_total_mib: Some(16384),
+            battery_percent: Some((55.0 + (phase * 0.7).sin() * 38.0).clamp(15.0, 100.0) as u8),
+            rss_kib: Some(1120),
+            lat: Some(lat),
+            lng: Some(lng),
+        });
+        hm_coarse.push_back(TelemetrySample {
+            ts,
+            cpu_percent: Some((6.0 + (phase * 0.5).sin().abs() * 8.0) as f32),
+            temp_celsius: Some((38.5 + (phase * 0.5).cos() * 3.0) as f32),
+            mem_used_mib: Some((3100.0 + (phase * 0.25).sin() * 240.0) as u64),
+            mem_total_mib: Some(16384),
+            battery_percent: None,
+            rss_kib: Some(1090),
+            lat: Some(40.4141),
+            lng: Some(-3.7082),
+        });
+        ws_coarse.push_back(TelemetrySample {
+            ts,
+            cpu_percent: Some((18.0 + (phase * 0.6).cos().abs() * 28.0) as f32),
+            temp_celsius: Some((46.0 + (phase * 0.6).sin().abs() * 14.0) as f32),
+            mem_used_mib: Some((7200.0 + phase.sin() * 1600.0) as u64),
+            mem_total_mib: Some(32768),
+            battery_percent: None,
+            rss_kib: Some(1180),
+            lat: Some(40.4168),
+            lng: Some(-3.7038),
+        });
+    }
+
+    // Last 24h (every 10 min -> 144 points)
+    for step in (0..=144).rev() {
+        let age = step * 600;
+        let ts = now.saturating_sub(age);
+        let phase = (step as f64) * 0.22;
+        let (lat, lng) = coord_at(age);
+        tp_recent.push_back(TelemetrySample {
+            ts,
+            cpu_percent: Some(
+                (10.0 + (phase.sin() * 12.0).abs() + (phase * 0.3).cos().abs() * 5.0) as f32,
+            ),
+            temp_celsius: Some((41.5 + phase.sin() * 5.5) as f32),
+            mem_used_mib: Some((4900.0 + phase.cos() * 650.0) as u64),
+            mem_total_mib: Some(16384),
+            battery_percent: Some((70.0 + (phase * 0.5).cos() * 24.0).clamp(22.0, 99.0) as u8),
+            rss_kib: Some(1120),
+            lat: Some(lat),
+            lng: Some(lng),
+        });
+        hm_recent.push_back(TelemetrySample {
+            ts,
+            cpu_percent: Some((5.5 + (phase * 0.4).sin().abs() * 6.5) as f32),
+            temp_celsius: Some((38.8 + (phase * 0.3).cos() * 2.2) as f32),
+            mem_used_mib: Some((3120.0 + (phase * 0.2).sin() * 180.0) as u64),
+            mem_total_mib: Some(16384),
+            battery_percent: None,
+            rss_kib: Some(1090),
+            lat: Some(40.4141),
+            lng: Some(-3.7082),
+        });
+        if age >= 1840 {
+            ws_recent.push_back(TelemetrySample {
+                ts,
+                cpu_percent: Some((12.4 + (phase * 0.5).sin().abs() * 22.0) as f32),
+                temp_celsius: Some((44.0 + (phase * 0.5).cos().abs() * 10.0) as f32),
+                mem_used_mib: Some((6400.0 + phase.sin() * 900.0) as u64),
+                mem_total_mib: Some(32768),
+                battery_percent: None,
+                rss_kib: Some(1180),
+                lat: Some(40.4168),
+                lng: Some(-3.7038),
+            });
+        }
+    }
+
+    recent_map.insert("demo-thinkpad".to_string(), tp_recent);
+    coarse_map.insert("demo-thinkpad".to_string(), tp_coarse);
+    recent_map.insert("demo-homelab".to_string(), hm_recent);
+    coarse_map.insert("demo-homelab".to_string(), hm_coarse);
+    recent_map.insert("demo-workstation".to_string(), ws_recent);
+    coarse_map.insert("demo-workstation".to_string(), ws_coarse);
+
+    (recent_map, coarse_map)
 }
 
 #[cfg(test)]
@@ -2294,6 +2642,654 @@ mod tests {
         let demos = demo_devices();
         assert_eq!(demos.len(), 3);
         assert!(demos.iter().any(|d| d.canary));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- downsample_samples (4 tests) ---
+    #[test]
+    fn downsample_samples_returns_raw_when_bucket_zero_or_trivial() {
+        assert!(downsample_samples(Vec::new(), 300).is_empty());
+
+        let s1 = TelemetrySample {
+            ts: 310,
+            cpu_percent: Some(15.0),
+            temp_celsius: Some(42.0),
+            mem_used_mib: Some(2048),
+            mem_total_mib: Some(8192),
+            battery_percent: Some(80),
+            rss_kib: Some(1200),
+            lat: Some(40.4168),
+            lng: Some(-3.7038),
+        };
+        let s2 = TelemetrySample {
+            ts: 325,
+            cpu_percent: Some(25.0),
+            temp_celsius: Some(46.0),
+            mem_used_mib: Some(2560),
+            mem_total_mib: Some(8192),
+            battery_percent: Some(78),
+            rss_kib: Some(1300),
+            lat: Some(40.4245),
+            lng: Some(-3.6885),
+        };
+
+        let single = downsample_samples(vec![s1.clone()], 300);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].ts, 310);
+
+        let raw_zero = downsample_samples(vec![s1, s2], 0);
+        assert_eq!(raw_zero.len(), 2);
+        assert_eq!(raw_zero[0].ts, 310);
+        assert_eq!(raw_zero[1].ts, 325);
+    }
+
+    #[test]
+    fn downsample_samples_buckets_60s_movement_bursts_for_24h_windows() {
+        let samples = vec![
+            // Minute bucket 2: [120..179]
+            TelemetrySample {
+                ts: 120,
+                cpu_percent: Some(10.0),
+                temp_celsius: Some(40.0),
+                mem_used_mib: Some(2000),
+                mem_total_mib: Some(8192),
+                battery_percent: Some(90),
+                rss_kib: Some(1100),
+                lat: Some(40.4168),
+                lng: Some(-3.7038),
+            },
+            TelemetrySample {
+                ts: 135,
+                cpu_percent: Some(20.0),
+                temp_celsius: Some(44.0),
+                mem_used_mib: Some(2200),
+                mem_total_mib: Some(8192),
+                battery_percent: Some(88),
+                rss_kib: Some(1120),
+                lat: Some(40.4175),
+                lng: Some(-3.7030),
+            },
+            TelemetrySample {
+                ts: 150,
+                cpu_percent: Some(30.0),
+                temp_celsius: Some(48.0),
+                mem_used_mib: Some(2400),
+                mem_total_mib: Some(8192),
+                battery_percent: Some(86),
+                rss_kib: Some(1140),
+                lat: Some(40.4182),
+                lng: Some(-3.7022),
+            },
+            // Minute bucket 3: [180..239]
+            TelemetrySample {
+                ts: 185,
+                cpu_percent: Some(40.0),
+                temp_celsius: Some(50.0),
+                mem_used_mib: Some(2600),
+                mem_total_mib: Some(8192),
+                battery_percent: Some(84),
+                rss_kib: Some(1160),
+                lat: Some(40.4190),
+                lng: Some(-3.7010),
+            },
+        ];
+
+        let out = downsample_samples(samples, 60);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].ts, 150);
+        assert!((out[0].cpu_percent.unwrap() - 20.0).abs() < 1e-4);
+        assert!((out[0].temp_celsius.unwrap() - 44.0).abs() < 1e-4);
+        assert_eq!(out[0].mem_used_mib, Some(2200));
+        assert_eq!(out[0].battery_percent, Some(88));
+        assert_eq!(out[0].lat, Some(40.4182));
+        assert_eq!(out[0].lng, Some(-3.7022));
+        assert_eq!(out[1].ts, 185);
+        assert_eq!(out[1].lat, Some(40.4190));
+    }
+
+    #[test]
+    fn downsample_samples_averages_scalars_and_preserves_latest_valid_coords() {
+        let samples = vec![
+            // Bucket 1 (ts / 300 == 1): [300..599]
+            TelemetrySample {
+                ts: 310,
+                cpu_percent: Some(10.0),
+                temp_celsius: Some(40.0),
+                mem_used_mib: Some(2000),
+                mem_total_mib: Some(8192),
+                battery_percent: Some(80),
+                rss_kib: Some(1000),
+                lat: Some(40.4168),
+                lng: Some(-3.7038),
+            },
+            TelemetrySample {
+                ts: 420,
+                cpu_percent: Some(20.0),
+                temp_celsius: Some(50.0),
+                mem_used_mib: Some(3001),
+                mem_total_mib: Some(16384),
+                battery_percent: Some(91),
+                rss_kib: Some(1501),
+                lat: Some(40.4245),
+                lng: Some(-3.6885),
+            },
+            // Missing scalars & missing coords must not dilute averages or wipe latest_coords
+            TelemetrySample {
+                ts: 500,
+                cpu_percent: None,
+                temp_celsius: None,
+                mem_used_mib: None,
+                mem_total_mib: Some(8192),
+                battery_percent: None,
+                rss_kib: None,
+                lat: None,
+                lng: None,
+            },
+            // Bucket 2 (ts / 300 == 2): [600..899] with partial/absent coords
+            TelemetrySample {
+                ts: 620,
+                cpu_percent: Some(30.0),
+                temp_celsius: None,
+                mem_used_mib: Some(4000),
+                mem_total_mib: Some(8192),
+                battery_percent: None,
+                rss_kib: Some(2000),
+                lat: Some(41.0),
+                lng: None,
+            },
+            TelemetrySample {
+                ts: 750,
+                cpu_percent: Some(50.0),
+                temp_celsius: None,
+                mem_used_mib: Some(4000),
+                mem_total_mib: Some(8192),
+                battery_percent: None,
+                rss_kib: Some(2200),
+                lat: None,
+                lng: Some(-4.0),
+            },
+        ];
+
+        let out = downsample_samples(samples, 300);
+        assert_eq!(out.len(), 2);
+
+        let b1 = &out[0];
+        assert_eq!(b1.ts, 500);
+        assert!((b1.cpu_percent.unwrap() - 15.0).abs() < 1e-4);
+        assert!((b1.temp_celsius.unwrap() - 45.0).abs() < 1e-4);
+        assert_eq!(b1.mem_used_mib, Some(2501));
+        assert_eq!(b1.mem_total_mib, Some(16384));
+        assert_eq!(b1.battery_percent, Some(86));
+        assert_eq!(b1.rss_kib, Some(1251));
+        // Latest valid coordinate pair preserved verbatim (never averaged to midpoint)
+        assert_eq!(b1.lat, Some(40.4245));
+        assert_eq!(b1.lng, Some(-3.6885));
+
+        let b2 = &out[1];
+        assert_eq!(b2.ts, 750);
+        assert!((b2.cpu_percent.unwrap() - 40.0).abs() < 1e-4);
+        assert_eq!(b2.temp_celsius, None);
+        assert_eq!(b2.mem_used_mib, Some(4000));
+        assert_eq!(b2.mem_total_mib, Some(8192));
+        assert_eq!(b2.battery_percent, None);
+        assert_eq!(b2.rss_kib, Some(2100));
+        assert_eq!(b2.lat, None);
+        assert_eq!(b2.lng, None);
+    }
+
+    #[test]
+    fn downsample_samples_respects_bucket_boundaries_and_clamps_battery() {
+        let samples = vec![
+            TelemetrySample {
+                ts: 599,
+                cpu_percent: Some(10.0),
+                temp_celsius: None,
+                mem_used_mib: None,
+                mem_total_mib: None,
+                battery_percent: Some(120),
+                rss_kib: None,
+                lat: Some(1.0),
+                lng: Some(2.0),
+            },
+            TelemetrySample {
+                ts: 600,
+                cpu_percent: Some(90.0),
+                temp_celsius: None,
+                mem_used_mib: None,
+                mem_total_mib: None,
+                battery_percent: Some(50),
+                rss_kib: None,
+                lat: Some(3.0),
+                lng: Some(4.0),
+            },
+        ];
+
+        let out = downsample_samples(samples, 300);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].ts, 599);
+        assert_eq!(out[0].battery_percent, Some(100));
+        assert_eq!(out[0].lat, Some(1.0));
+        assert_eq!(out[1].ts, 600);
+        assert_eq!(out[1].battery_percent, Some(50));
+        assert_eq!(out[1].lat, Some(3.0));
+    }
+
+    // --- get_history 7-day & coarse archive behavior (2 tests) ---
+    #[tokio::test]
+    async fn get_history_combines_coarse_and_recent_downsamples_and_clamps_hours() {
+        let dir = tmp_dir("hist-7d");
+        let st = AppState::new(base_meta(dir.clone())).unwrap();
+        let now = now_unix_secs();
+
+        let b_5d = ((now - 5 * 86400) / 300) * 300;
+        let ts_2h = ((now - 2 * 3600) / 300) * 300 + 60;
+        let b_recent = ((now - 600) / 300) * 300;
+
+        let mk_sample = |ts: u64, cpu: f32, lat: f64, lng: f64| TelemetrySample {
+            ts,
+            cpu_percent: Some(cpu),
+            temp_celsius: Some(40.0),
+            mem_used_mib: Some(4096),
+            mem_total_mib: Some(16384),
+            battery_percent: Some(80),
+            rss_kib: Some(1100),
+            lat: Some(lat),
+            lng: Some(lng),
+        };
+
+        {
+            let mut coarse = st.coarse_history.write().unwrap();
+            let cq = coarse.entry("dev-hist".into()).or_default();
+            // Older than 7 days -> must always be filtered out even when hours > 168
+            cq.push_back(mk_sample(now - 170 * 3600, 99.0, 1.0, 1.0));
+            // Two samples inside the same 300s bucket 5 days ago
+            cq.push_back(mk_sample(b_5d + 60, 20.0, 40.4168, -3.7038));
+            cq.push_back(mk_sample(b_5d + 180, 40.0, 40.4378, -3.7130));
+            // Overlapping ts also present in recent history (tests dedup_by_key)
+            cq.push_back(mk_sample(ts_2h, 15.0, 40.4202, -3.6965));
+        }
+        {
+            let mut recent = st.history.write().unwrap();
+            let rq = recent.entry("dev-hist".into()).or_default();
+            rq.push_back(mk_sample(ts_2h, 15.0, 40.4202, -3.6965));
+            // Two dense 15s samples inside the same 60s bucket + another later in the same 300s bucket
+            rq.push_back(mk_sample(b_recent + 20, 40.0, 40.4220, -3.6925));
+            rq.push_back(mk_sample(b_recent + 35, 60.0, 40.4228, -3.6918));
+            rq.push_back(mk_sample(b_recent + 150, 80.0, 40.4245, -3.6885));
+        }
+
+        // hours = 0 clamps to 1h -> raw recent samples (no downsampling for <=6h)
+        let h0 = st.get_history("dev-hist", 0).await;
+        let h1 = st.get_history("dev-hist", 1).await;
+        assert_eq!(h0.len(), 3);
+        assert_eq!(h1.len(), 3);
+        assert_eq!(h0[0].ts, b_recent + 20);
+        assert_eq!(h0[1].ts, b_recent + 35);
+        assert_eq!(h0[2].ts, b_recent + 150);
+
+        // hours = 24 downsamples into 60s buckets: merges +20/+35 while keeping ts_2h (deduped) and +150
+        let h24 = st.get_history("dev-hist", 24).await;
+        assert_eq!(h24.len(), 3);
+        assert_eq!(h24[0].ts, ts_2h);
+        assert_eq!(h24[1].ts, b_recent + 35);
+        assert!((h24[1].cpu_percent.unwrap() - 50.0).abs() < 1e-4);
+        assert_eq!(h24[1].lat, Some(40.4228));
+        assert_eq!(h24[2].ts, b_recent + 150);
+
+        // hours = 168 and hours = 999 (clamped to 168) both serve 7d downsampled into 300s buckets
+        let h168 = st.get_history("dev-hist", 168).await;
+        let h999 = st.get_history("dev-hist", 999).await;
+        assert_eq!(h168.len(), 3);
+        assert_eq!(h999.len(), 3);
+        assert_eq!(h168[0].ts, h999[0].ts);
+        assert_eq!(h168[2].ts, h999[2].ts);
+
+        // Verify 5-day bucket averaged CPU & kept latest coords without averaging
+        assert_eq!(h168[0].ts, b_5d + 180);
+        assert!((h168[0].cpu_percent.unwrap() - 30.0).abs() < 1e-4);
+        assert_eq!(h168[0].lat, Some(40.4378));
+        assert_eq!(h168[0].lng, Some(-3.7130));
+
+        // Verify middle and recent buckets are sorted chronologically
+        assert_eq!(h168[1].ts, ts_2h);
+        assert_eq!(h168[2].ts, b_recent + 150);
+        assert!((h168[2].cpu_percent.unwrap() - 60.0).abs() < 1e-4);
+        assert_eq!(h168[2].lat, Some(40.4245));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn maybe_record_sample_archives_evicted_samples_into_coarse_history() {
+        let dir = tmp_dir("hist-evict");
+        let st = AppState::new(base_meta(dir.clone())).unwrap();
+        let now = now_unix_secs();
+
+        let mut dev = demo_devices().remove(1);
+        dev.id = "evict-dev".into();
+        let start = now - (MAX_MEM_HISTORY_PER_DEVICE as u64) * 60 - 3600;
+
+        {
+            let mut hist = st.history.write().unwrap();
+            let q = hist.entry(dev.id.clone()).or_default();
+            for i in 0..MAX_MEM_HISTORY_PER_DEVICE {
+                q.push_back(TelemetrySample {
+                    ts: start + (i as u64) * 60,
+                    cpu_percent: Some(12.0),
+                    temp_celsius: Some(40.0),
+                    mem_used_mib: Some(4000),
+                    mem_total_mib: Some(16384),
+                    battery_percent: Some(80),
+                    rss_kib: Some(1100),
+                    lat: Some(40.4168),
+                    lng: Some(-3.7038),
+                });
+            }
+        }
+
+        // Recording a new sample evicts the oldest (at `start`, > 24h ago) into `coarse_history`
+        st.maybe_record_sample(&dev, now);
+        assert_eq!(
+            st.history.read().unwrap()["evict-dev"].len(),
+            MAX_MEM_HISTORY_PER_DEVICE
+        );
+        {
+            let coarse = st.coarse_history.read().unwrap();
+            assert_eq!(coarse["evict-dev"].len(), 1);
+            assert_eq!(coarse["evict-dev"][0].ts, start);
+        }
+
+        let h168 = st.get_history("evict-dev", 168).await;
+        assert!(h168.first().unwrap().ts >= start);
+        assert!(h168.first().unwrap().ts < now - 24 * 3600);
+        assert_eq!(h168.last().unwrap().ts, now);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maybe_record_sample_throttles_coarse_move_archive_to_60s_and_skips_expired() {
+        let dir = tmp_dir("coarse-throttle");
+        let st = AppState::new(base_meta(dir.clone())).unwrap();
+        let now = now_unix_secs();
+
+        let mut dev = demo_devices().remove(1);
+        dev.id = "coarse-mover".into();
+        let base_ts = now - 2 * 86400; // 2 days ago (within 7d retention)
+
+        let mk = |ts: u64, lat: Option<f64>, lng: Option<f64>| TelemetrySample {
+            ts,
+            cpu_percent: Some(15.0),
+            temp_celsius: Some(42.0),
+            mem_used_mib: Some(4096),
+            mem_total_mib: Some(16384),
+            battery_percent: Some(80),
+            rss_kib: Some(1100),
+            lat,
+            lng,
+        };
+
+        // Pre-fill history with MAX_MEM_HISTORY_PER_DEVICE samples; front 7 entries test eviction rules:
+        // [0]: expired (>7d) -> must NOT be archived
+        // [1]: valid first sample with NO coords -> archived (cq len = 1)
+        // [2]: +20s later with first fix -> moved=true but gap=20s < 60s -> throttled (cq len = 1)
+        // [3]: +60s after [1] with first fix -> moved=true and gap=60s >= 60s -> archived (cq len = 2)
+        // [4]: +30s after [3] moved significantly -> gap=30s < 60s -> throttled (cq len = 2)
+        // [5]: +60s after [3] moved significantly -> gap=60s >= 60s -> archived (cq len = 3)
+        // [6]: +60s after [5] stationary -> moved=false and gap=60s < 600s -> throttled (cq len = 3)
+        {
+            let mut hist = st.history.write().unwrap();
+            let q = hist.entry(dev.id.clone()).or_default();
+            q.push_back(mk(
+                now - HISTORY_RETENTION_SECS - 300,
+                Some(40.4),
+                Some(-3.7),
+            ));
+            q.push_back(mk(base_ts, None, None));
+            q.push_back(mk(base_ts + 20, Some(40.41), Some(-3.70)));
+            q.push_back(mk(base_ts + 60, Some(40.41), Some(-3.70)));
+            q.push_back(mk(base_ts + 90, Some(40.42), Some(-3.70)));
+            q.push_back(mk(base_ts + 120, Some(40.43), Some(-3.70)));
+            q.push_back(mk(base_ts + 180, Some(40.43), Some(-3.70)));
+            let mut ts = now - (MAX_MEM_HISTORY_PER_DEVICE as u64) * 60;
+            while q.len() < MAX_MEM_HISTORY_PER_DEVICE {
+                q.push_back(mk(ts, Some(40.43), Some(-3.70)));
+                ts += 60;
+            }
+        }
+
+        // Trigger 7 evictions cleanly at 60s spacing
+        let mut rec_ts = now;
+        st.maybe_record_sample(&dev, rec_ts); // evicts [0] (expired)
+        assert!(
+            st.coarse_history
+                .read()
+                .unwrap()
+                .get(&dev.id)
+                .is_none_or(VecDeque::is_empty),
+            "expired >7d sample must not be archived"
+        );
+
+        rec_ts += 60;
+        st.maybe_record_sample(&dev, rec_ts); // evicts [1] (no coords)
+        assert_eq!(st.coarse_history.read().unwrap()[&dev.id].len(), 1);
+
+        rec_ts += 60;
+        st.maybe_record_sample(&dev, rec_ts); // evicts [2] (first fix, gap=20s < 60s -> throttled)
+        assert_eq!(st.coarse_history.read().unwrap()[&dev.id].len(), 1);
+
+        rec_ts += 60;
+        st.maybe_record_sample(&dev, rec_ts); // evicts [3] (first fix, gap=60s -> archived)
+        assert_eq!(st.coarse_history.read().unwrap()[&dev.id].len(), 2);
+
+        rec_ts += 60;
+        st.maybe_record_sample(&dev, rec_ts); // evicts [4] (moved, gap=30s < 60s -> throttled)
+        assert_eq!(st.coarse_history.read().unwrap()[&dev.id].len(), 2);
+
+        rec_ts += 60;
+        st.maybe_record_sample(&dev, rec_ts); // evicts [5] (moved, gap=60s -> archived)
+        assert_eq!(st.coarse_history.read().unwrap()[&dev.id].len(), 3);
+
+        rec_ts += 60;
+        st.maybe_record_sample(&dev, rec_ts); // evicts [6] (stationary, gap=60s < 600s -> throttled)
+        let cq = &st.coarse_history.read().unwrap()[&dev.id];
+        assert_eq!(cq.len(), 3);
+        assert_eq!(cq[0].ts, base_ts);
+        assert_eq!(cq[1].ts, base_ts + 60);
+        assert_eq!(cq[1].lat, Some(40.41));
+        assert_eq!(cq[2].ts, base_ts + 120);
+        assert_eq!(cq[2].lat, Some(40.43));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- seed_demo: true multi-day telemetry & location trails (2 tests) ---
+    #[tokio::test]
+    async fn demo_seed_provides_multiday_telemetry_and_distinct_trails_for_thinkpad() {
+        let dir = tmp_dir("demo-tp-trail");
+        let mut m = base_meta(dir.clone());
+        m.seed_demo = true;
+        let st = AppState::new(m).unwrap();
+
+        let h24 = st.get_history("demo-thinkpad", 24).await;
+        let h168 = st.get_history("demo-thinkpad", 168).await;
+
+        assert!(
+            h24.len() > 20,
+            "expected dense 24h history for demo-thinkpad"
+        );
+        assert!(
+            h168.len() > h24.len(),
+            "expected 7d history to contain more points than 24h"
+        );
+        assert!(h24.windows(2).all(|w| w[0].ts < w[1].ts));
+        assert!(h168.windows(2).all(|w| w[0].ts < w[1].ts));
+
+        let span_7d = h168.last().unwrap().ts - h168.first().unwrap().ts;
+        assert!(
+            span_7d >= 6 * 86400,
+            "expected >= 6d span for 7d demo history, got {span_7d}s"
+        );
+
+        let unique_coords = |samples: &[TelemetrySample]| -> HashSet<(i64, i64)> {
+            samples
+                .iter()
+                .filter_map(|s| {
+                    Some((
+                        (s.lat? * 10_000.0).round() as i64,
+                        (s.lng? * 10_000.0).round() as i64,
+                    ))
+                })
+                .collect()
+        };
+
+        let coords_24 = unique_coords(&h24);
+        let coords_168 = unique_coords(&h168);
+        assert!(
+            coords_24.len() >= 4,
+            "expected multiple distinct locations in 24h, got {}",
+            coords_24.len()
+        );
+        assert!(
+            coords_168.len() > coords_24.len(),
+            "expected 7d trail to include additional multi-day locations ({} vs {})",
+            coords_168.len(),
+            coords_24.len()
+        );
+        assert!(
+            h168.iter()
+                .all(|s| s.cpu_percent.is_some() && s.battery_percent.is_some())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn demo_seed_keeps_homelab_stationary_across_24h_and_7d() {
+        let dir = tmp_dir("demo-hl-static");
+        let mut m = base_meta(dir.clone());
+        m.seed_demo = true;
+        let st = AppState::new(m).unwrap();
+
+        let h24 = st.get_history("demo-homelab", 24).await;
+        let h168 = st.get_history("demo-homelab", 168).await;
+
+        assert!(!h24.is_empty());
+        assert!(h168.last().unwrap().ts - h168.first().unwrap().ts >= 6 * 86400);
+
+        for samples in [&h24, &h168] {
+            let unique: HashSet<(i64, i64)> = samples
+                .iter()
+                .filter_map(|s| {
+                    Some((
+                        (s.lat? * 10_000.0).round() as i64,
+                        (s.lng? * 10_000.0).round() as i64,
+                    ))
+                })
+                .collect();
+            assert_eq!(unique.len(), 1, "demo-homelab must stay stationary");
+            assert!(samples.iter().all(|s| s.battery_percent.is_none()));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- maybe_record_sample movement acceleration vs throttle (2 tests) ---
+    #[test]
+    fn maybe_record_sample_accelerates_on_significant_move_after_10s() {
+        let dir = tmp_dir("move-accel");
+        let st = AppState::new(base_meta(dir.clone())).unwrap();
+        let mut dev = demo_devices().remove(1);
+        dev.id = "mover".into();
+        dev.auto_location = Some(LocationInfo {
+            lat: 40.4168,
+            lng: -3.7038,
+            accuracy_m: Some(15.0),
+            label: None,
+            source: LocationSource::Gps,
+            updated_at: 1000,
+        });
+
+        let t0 = now_unix_secs() - 300;
+        st.maybe_record_sample(&dev, t0);
+        assert_eq!(st.history.read().unwrap()["mover"].len(), 1);
+
+        // Move > MOVE_THRESHOLD_DEG (0.0002), but only 9s elapsed -> still throttled
+        dev.auto_location.as_mut().unwrap().lat = 40.4175;
+        st.maybe_record_sample(&dev, t0 + 9);
+        assert_eq!(st.history.read().unwrap()["mover"].len(), 1);
+
+        // At 10s elapsed (well inside 60s throttle window) -> accelerated sample recorded
+        st.maybe_record_sample(&dev, t0 + 10);
+        {
+            let q = &st.history.read().unwrap()["mover"];
+            assert_eq!(q.len(), 2);
+            assert_eq!(q[1].ts, t0 + 10);
+            assert_eq!(q[1].lat, Some(40.4175));
+        }
+
+        // Subsequent significant longitude move 15s later -> also recorded ahead of 60s window
+        dev.auto_location.as_mut().unwrap().lng = -3.7030;
+        st.maybe_record_sample(&dev, t0 + 25);
+        {
+            let q = &st.history.read().unwrap()["mover"];
+            assert_eq!(q.len(), 3);
+            assert_eq!(q[2].ts, t0 + 25);
+            assert_eq!(q[2].lng, Some(-3.7030));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maybe_record_sample_throttles_stationary_jitter_and_records_first_fix() {
+        let dir = tmp_dir("move-throttle");
+        let st = AppState::new(base_meta(dir.clone())).unwrap();
+        let mut dev = demo_devices().remove(1);
+        dev.id = "jitter-dev".into();
+        dev.auto_location = Some(LocationInfo {
+            lat: 40.4168,
+            lng: -3.7038,
+            accuracy_m: Some(15.0),
+            label: None,
+            source: LocationSource::Gps,
+            updated_at: 1000,
+        });
+
+        let t0 = now_unix_secs() - 300;
+        st.maybe_record_sample(&dev, t0);
+
+        // Sub-threshold jitter (< 0.0002 deg) must stay throttled until 60s
+        dev.auto_location.as_mut().unwrap().lat = 40.41685;
+        dev.auto_location.as_mut().unwrap().lng = -3.70385;
+        st.maybe_record_sample(&dev, t0 + 30);
+        st.maybe_record_sample(&dev, t0 + 59);
+        assert_eq!(st.history.read().unwrap()["jitter-dev"].len(), 1);
+
+        // At 60s elapsed -> recorded even though stationary
+        st.maybe_record_sample(&dev, t0 + 60);
+        assert_eq!(st.history.read().unwrap()["jitter-dev"].len(), 2);
+
+        // Acquiring a first location fix after >= 10s also accelerates ahead of 60s
+        let mut no_loc = demo_devices().remove(1);
+        no_loc.id = "first-fix".into();
+        no_loc.auto_location = None;
+        no_loc.pinned_location = None;
+        st.maybe_record_sample(&no_loc, t0);
+        no_loc.auto_location = Some(LocationInfo {
+            lat: 40.4168,
+            lng: -3.7038,
+            accuracy_m: Some(20.0),
+            label: None,
+            source: LocationSource::WifiWps,
+            updated_at: t0 + 12,
+        });
+        st.maybe_record_sample(&no_loc, t0 + 12);
+        let q = &st.history.read().unwrap()["first-fix"];
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].lat, None);
+        assert_eq!(q[1].lat, Some(40.4168));
 
         let _ = fs::remove_dir_all(&dir);
     }
